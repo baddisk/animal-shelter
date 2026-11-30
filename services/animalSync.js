@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const dataPath = require('../lib/dataPath');
+const shelterContact = require('../js/shelterContact');
 
 const SYNC_MS = 20 * 60_000;
 const CRAWL_MIN_GAP_MS = 12 * 60 * 60_000;
@@ -32,15 +33,13 @@ function needsCrawl(a, today = yearRange().endde) {
 const PUBLIC_FIELDS = ('desertionNo noticeNo happenDt happenPlace noticeSdt noticeEdt processState updTm ' +
   'upKindCd upKindNm kindCd kindNm kindFullNm age weight sexCd neuterYn colorCd specialMark ' +
   'careNm careAddr orgNm popfile').split(' ');
-function publicItem(raw) {
+function animalFields(raw) {
   const a = { desertionNo: noOf(raw) };
   for (const k of PUBLIC_FIELDS) if (k !== 'desertionNo' && (typeof raw[k] === 'string' || typeof raw[k] === 'number')) a[k] = raw[k];
   for (let i = 1; i <= 8; i++) {
     const url = raw['popfile'+i] || raw['popFile'+i] || raw['POPFILE'+i];
     if (typeof url === 'string' && url.trim()) a['popfile'+i] = url.trim();
   }
-  // 입양 문의에 쓰는 기관 대표 유선번호만. 개인 휴대전화·담당자 연락처는 제외.
-  if (/^0(?:2|[3-6][1-5])[- .]?\d{3,4}[- .]?\d{4}$/.test(String(raw.careTel || '').trim())) a.careTel = String(raw.careTel).trim();
   return a;
 }
 // 디스크에는 동물 식별·분류·공고·사진 정보만 남긴다. 연락처와 자유기재 필드는 메모리 전용.
@@ -62,7 +61,8 @@ function cachePhoto(value) {
   } catch (_) {return '';}
 }
 function persistedItem(item) {
-  const out={};
+  const contact=shelterContact.registered(item);
+  const out=contact ? {shelterContactId:contact.id} : {}; // 공개 기관 ID만, 연락처 자체는 제외
   for (const k of DISK_FIELDS) {
     const v=item[k];
     if (typeof v==='number' || (typeof v==='string' && v.length<=160 && !/[<>@\r\n]/.test(v) &&
@@ -120,7 +120,8 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
     try {
       const c = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
       if (!Array.isArray(c.items) || !c.items.length || !Number.isFinite(Date.parse(c.syncedAt))) return;
-      const items = c.items.map(x=>persistedItem(publicItem(x)));
+      // 예전 캐시의 전화 필드는 신뢰하지 않는다. 인식하는 기관 ID만 복원한다.
+      const items = c.items.map(x=>persistedItem({...animalFields(x),shelterContactId:shelterContact.registered(x)?.id}));
       if(items.some(a=>!noOf(a)&&!a.noticeNo))return;
       const extra = Object.create(null);
       for (const [no, rec] of Object.entries(c.extra || {})) {
@@ -130,8 +131,13 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
         for (const k of ['updTm','attemptedUpdTm']) if (typeof rec[k]==='string' && rec[k].length<=64) row[k]=rec[k];
         extra[no]=row;
       }
-      snap = { items, syncedAt: c.syncedAt, extra, crawlTargets: 0 };
-      diskItems=items; indexItems(); prune(kstToday(now()));
+      diskItems=items;
+      const restored=items.map(a=>{
+        const contact=shelterContact.registered(a);
+        return contact ? {...a,careNm:contact.name,orgNm:contact.org,careTel:contact.phone} : a;
+      });
+      snap = { items:restored, syncedAt:c.syncedAt, extra, crawlTargets:0 };
+      indexItems(); prune(kstToday(now()));
     } catch (err) { if (err.code !== 'ENOENT') console.warn('[sync] 스냅샷을 읽지 못해 다시 동기화합니다.'); }
   }
   async function saveToDisk() {
@@ -189,7 +195,7 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
     const unique = new Map();
     for (const row of raw) {
       if (!row || (!noOf(row) && !row.noticeNo)) throw new Error('incomplete');
-      unique.set(noOf(row) || String(row.noticeNo), publicItem(row));
+      unique.set(noOf(row) || String(row.noticeNo), {...animalFields(row),...shelterContact.fromApi(row)});
     }
     snap.items = [...unique.values()]; snap.syncedAt = new Date(now()).toISOString();
     diskItems=snap.items.map(persistedItem); indexItems(); prune(range.endde); await saveToDisk();

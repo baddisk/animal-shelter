@@ -370,7 +370,8 @@ function readListCache() {
 // 서버의 디스크 사본처럼 카드 복원에 필요한 동물 필드만 영속화한다.
 // 상담 전화·직원 정보·자유기재 위치/특징·케어 로그 제목을 localStorage에 넣지 않는다.
 function cachedCard(a) {
-  const r={};
+  const contact=window.CarelinkShelterContact?.registered(a);
+  const r=contact ? {shelterContactId:contact.id} : {};
   const post=instagramUrlOf(a);if(post)r.instagramUrl=post; // 정규 게시물 주소만, 쿼리/방문자 정보 제외
   const fields='desertionNo noticeNo happenDt noticeSdt noticeEdt processState updTm upKindCd upKindNm kindCd kindNm kindFullNm age weight sexCd neuterYn colorCd customStatus statusUpdatedAt logCount shareId shortCode'.split(' ');
   for(const k of fields) if (typeof a[k]==='number' || (typeof a[k]==='string' && a[k].length<=160 && !/[<>@\r\n]/.test(a[k]) &&
@@ -409,8 +410,11 @@ function applyList(items) {
       syncInstaSection(activeAnimal);
       if(scroller && top!=null)scroller.scrollTop=top;
     }else if(!fresh){
-      // 성공한 새 목록에서 빠진 개체의 오래된 게시물/재생 프레임은 남기지 않는다.
+      // 성공한 새 목록에서 빠진 개체의 이전 전화 링크·게시물·재생 프레임은 남기지 않는다.
       delete activeAnimal.instagramUrl;
+      delete activeAnimal.careTel; delete activeAnimal.shelterContactId;
+      const field=details?.querySelector('[data-shelter-phone]');
+      if(field)field.innerHTML=shelterPhoneHtml(activeAnimal);
       syncInstaSection(activeAnimal);
     }
   }
@@ -1355,7 +1359,17 @@ function renderModalContent(animal, kindTitle, stateText, noticePeriod, galleryO
   setupModalImageNavigation();
 }
 
+function shelterPhoneHtml(animal) {
+  const phone=window.CarelinkShelterContact?.dial(animal);
+  if(phone) return `<a href="${phone.href}" aria-label="보호소에 전화 걸기: ${phone.label}" style="color:#FF6B35; font-weight:bold; font-size:1.05rem;">📞 ${phone.label}</a>`;
+  // 구버전 캐시·미확인 기관: 다른 보호소나 관할 부서의 번호를 붙이지 않고 공식 조회 경로를 제공한다.
+  const no=getDesertionNo(animal), hasNotice=/^\d{15}$/.test(no);
+  const url=hasNotice ? `https://www.animal.go.kr/front/awtis/public/publicDtl.do?desertionNo=${no}&amp;menuNo=1000000055` : 'https://www.animal.go.kr/front/awtis/institution/institutionList.do?menuNo=1000000059';
+  return `<a href="${url}" target="_blank" rel="noopener noreferrer">${hasNotice?'공식 공고에서 전화번호 확인':'공식 보호센터 안내에서 확인'} ↗</a>`;
+}
+
 function modalDetailHtml(animal,kindTitle,stateText,noticePeriod) {
+  const contact = window.CarelinkShelterContact?.registered(animal);
   const badge = badgeFor(animal);
   const stateValue = animal.customStatus
     ? `<span style="font-weight:bold; color:${badge.color};">${badge.text}</span> <span class="state-api-sub">(시스템: ${escapeHtml(stateText)})</span>`
@@ -1387,10 +1401,10 @@ function modalDetailHtml(animal,kindTitle,stateText,noticePeriod) {
       <div class="shelter-info">
         <h3 class="shelter-title"><i class="fas fa-home"></i> 입양 문의처</h3>
         <div class="detail-grid shelter-grid">
-          <div class="detail-item full"><span class="label">보호센터명</span><span class="value" style="font-weight:bold;">${escapeHtml(animal.careNm || '강화군 동물보호센터')}</span></div>
-          <div class="detail-item full"><span class="label">보호소 주소</span><span class="value">${escapeHtml(animal.careAddr || '인천광역시 강화군')}</span></div>
-          <div class="detail-item"><span class="label">전화번호</span><span class="value">${animal.careTel ? `<a href="tel:${animal.careTel}" style="color:#FF6B35; font-weight:bold; font-size:1.05rem;">📞 ${animal.careTel}</a>` : '정보 없음'}</span></div>
-          <div class="detail-item"><span class="label">관할 부서</span><span class="value">${escapeHtml(animal.orgNm || '강화군')} (문의)</span></div>
+          <div class="detail-item full"><span class="label">보호센터명</span><span class="value" style="font-weight:bold;">${escapeHtml(animal.careNm || contact?.name || '센터명 미제공')}</span></div>
+          <div class="detail-item full"><span class="label">보호소 주소</span><span class="value">${escapeHtml(animal.careAddr || '주소 미제공')}</span></div>
+          <div class="detail-item"><span class="label">보호소 전화번호</span><span class="value" data-shelter-phone>${shelterPhoneHtml(animal)}</span></div>
+          <div class="detail-item"><span class="label">관할 부서</span><span class="value">${escapeHtml(animal.orgNm || contact?.org || '관할기관 미제공')}</span></div>
         </div>
 
         <a href="https://www.instagram.com/ganghwa_animal_care/" target="_blank" rel="noopener noreferrer" class="insta-brand-link" title="인스타그램으로 이동">
