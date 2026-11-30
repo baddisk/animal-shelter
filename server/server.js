@@ -9,6 +9,7 @@ const dataPath = require('../lib/dataPath');
 const { createAnimalSync, apiPhotoCount, filterAnimals, CRAWL_DELAY_MS } = require('../services/animalSync');
 const { registerQrRoutes } = require('./qrRoutes');
 const { normalize: normalizeInstagramUrl } = require('../js/instagramPost');
+const careDate = require('../js/careLogDate');
 const { shareFromCode, inNotice, QrError } = require('../services/qrPhoto');
 const https = require('https');
 const http = require('http');
@@ -198,18 +199,12 @@ function getRec(key, create = false) {
 function newId(prefix) {
   return prefix + Date.now().toString(36) + crypto.randomBytes(3).toString('hex');
 }
-function todayStr() {
-  return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
-}
-function sortLogs(rec) {
-  rec.logs.sort((a, b) =>
-    String(b.date).localeCompare(String(a.date)) ||
-    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
-  );
+function todayStr(ms = Date.now()) {
+  return new Date(ms + 9 * 3600 * 1000).toISOString().slice(0, 10);
 }
 function sanitizeLogInput(body) {
   return {
-    date: String(body?.date || '').replace(/\D/g, '').slice(0, 8),
+    date: careDate.key(body?.date),
     type: VALID_LOG_TYPES.includes(body?.type) ? body.type : 'note',
     title: String(body?.title || '').trim().slice(0, 120),
     content: String(body?.content || '').trim().slice(0, 2000)
@@ -219,8 +214,8 @@ function sanitizeLogInput(body) {
 function enrichItem(item) {
   const key = animalKeyOf(item);
   const rec = key ? db.animals[key] : null;
-  const logs = rec?.logs || [];
-  const last = logs[0];
+  const logs = Array.isArray(rec?.logs) ? rec.logs : [];
+  const last = careDate.latest(logs); // 예전 문서의 배열 순서를 가정하지 않는다.
   return {
     ...item,
     customStatus: rec?.status || null,          // null | 'foster' | 'adopting' | 'confirmed'
@@ -675,7 +670,7 @@ app.get('/sitemap.xml', async (req, res) => {
 // ---- 공개: 개체 케어 로그 조회 ----
 app.get('/api/animals/:key/logs', (req, res) => {
   const rec = getRec(String(req.params.key).trim());
-  res.json({ status: rec?.status || null, logs: rec?.logs || [] });
+  res.set('Cache-Control','no-store').json({status:rec?.status || null, logs:careDate.ordered(rec?.logs)});
 });
 
 // 관리자만 게시물 연결/교체/해제. 잘못된 입력과 명시적인 해제를 구분한다.
@@ -735,22 +730,24 @@ app.put('/api/admin/animals/:key/status', requireAdmin, careEdit(async (req, res
   }
   if ((existing?.status ?? null) === status) {
     // 같은 상태 재저장은 역사/날짜를 바꾸거나 빈 DB 레코드를 만들지 않는다.
-    return res.json({ ok: true, record: existing || { status: null, statusUpdatedAt: null, logs: [] } });
+    const current=existing || {status:null,statusUpdatedAt:null};
+    return res.json({ok:true,record:{...current,logs:careDate.ordered(current.logs)}});
   }
-  const rec = {status, statusUpdatedAt:status ? new Date().toISOString() : null, logs:[...(existing?.logs || [])]};
+  const now=Date.now(), stamp=new Date(now).toISOString();
+  const rec = {status, statusUpdatedAt:status ? stamp : null, logs:[...(existing?.logs || [])]};
 
   // 명시적으로 바뀐 단계만 한 줄 기록한다(보호중 복귀 포함). 과거 기록은 다시 쓰지 않는다.
   if (req.body.addLog !== false) {
     rec.logs.push({
       id: newId('l'),
-      date: todayStr(),
+      date: careDate.key(todayStr(now)),
       type: change.type,
       title: change.title,
       content: String(req.body?.note || '').trim().slice(0, 500),
-      createdAt: new Date().toISOString()
+      createdAt: stamp
     });
-    sortLogs(rec);
   }
+  rec.logs.sort(careDate.compare);
   try {
     await writeAnimalFields(key,rec);
     res.json({ok:true,record:getRec(key)});
@@ -761,11 +758,12 @@ app.put('/api/admin/animals/:key/status', requireAdmin, careEdit(async (req, res
 app.post('/api/admin/animals/:key/logs', requireAdmin, careEdit(async (req, res) => {
   const key = String(req.params.key).trim();
   const input = sanitizeLogInput(req.body);
-  if (!input.date || !input.title) return res.status(400).json({ error: '날짜와 제목은 필수입니다.' });
+  if (!input.date || !input.title) return res.status(400).json({ error: '유효한 케어 날짜와 제목을 입력해 주세요.' });
   const rec = getRec(key, true);
   const entry = { id: newId('l'), ...input, createdAt: new Date().toISOString() };
+  if (rec.logs == null) rec.logs=[]; // 기록 배열이 없는 예전 개체 문서
   rec.logs.push(entry);
-  sortLogs(rec);
+  rec.logs.sort(careDate.compare);
   await persistAnimal(key);
   res.json({ ok: true, log: entry, logs: rec.logs });
 }));
@@ -773,12 +771,12 @@ app.post('/api/admin/animals/:key/logs', requireAdmin, careEdit(async (req, res)
 app.put('/api/admin/animals/:key/logs/:logId', requireAdmin, careEdit(async (req, res) => {
   const key = String(req.params.key).trim();
   const rec = getRec(key);
-  const log = rec?.logs.find((l) => l.id === req.params.logId);
+  const log = rec?.logs?.find((l) => l.id === req.params.logId);
   if (!log) return res.status(404).json({ error: '로그를 찾을 수 없습니다.' });
   const input = sanitizeLogInput(req.body);
-  if (!input.date || !input.title) return res.status(400).json({ error: '날짜와 제목은 필수입니다.' });
+  if (!input.date || !input.title) return res.status(400).json({ error: '유효한 케어 날짜와 제목을 입력해 주세요.' });
   Object.assign(log, input);
-  sortLogs(rec);
+  rec.logs.sort(careDate.compare);
   await persistAnimal(key);
   res.json({ ok: true, logs: rec.logs });
 }));
@@ -787,7 +785,7 @@ app.delete('/api/admin/animals/:key/logs/:logId', requireAdmin, careEdit(async (
   const key = String(req.params.key).trim();
   const rec = getRec(key);
   if (!rec) return res.status(404).json({ error: '개체 기록이 없습니다.' });
-  rec.logs = rec.logs.filter((l) => l.id !== req.params.logId);
+  rec.logs = (rec.logs || []).filter((l) => l.id !== req.params.logId).sort(careDate.compare);
   await persistAnimal(key);
   res.json({ ok: true, logs: rec.logs });
 }));

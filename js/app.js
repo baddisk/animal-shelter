@@ -1039,7 +1039,7 @@ function buildTimelineEntries(animal, logs) {
     });
   }
   const manual = (logs || []).map((l) => ({ ...l, manual: true }));
-  return [...entries, ...manual].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  return window.CareLogDate.ordered([...entries, ...manual]);
 }
 
 function timelineHtml(animal, logs) {
@@ -1061,9 +1061,9 @@ function timelineHtml(animal, logs) {
             <div class="tl-marker" style="background:${meta.color}">${meta.icon}</div>
             <div class="tl-body">
               <div class="tl-head">
-                <span class="tl-date">${formatDate(e.date)}</span>
+                <span class="tl-date">${window.CareLogDate.label(e.date)}</span>
                 <span class="tl-type" style="color:${meta.color}; border-color:${meta.color}55">${meta.label}</span>
-                ${(!e.auto && i === 0) ? '<span class="tl-latest">최근</span>' : ''}
+                ${(!e.auto && i === 0 && window.CareLogDate.key(e.date)) ? '<span class="tl-latest">최근</span>' : ''}
                 ${e.auto ? '<span class="tl-auto-tag">시스템 자동</span>' : ''}
               </div>
               <div class="tl-title">${escapeHtml(e.title || '')}</div>

@@ -244,6 +244,7 @@ function renderPanel(opt = {}) {
     </div>
 
     <h3 id="logHeading">② 케어 기록 ${opt.loading ? '<i class="fas fa-circle-notch fa-spin" style="font-size:0.8rem;"></i>' : `(${(logs || []).length}건)`}</h3>
+    <p class="admin-hint">최근 케어 날짜부터 표시합니다. 날짜가 같으면 나중에 등록한 기록이 먼저 나옵니다.</p>
     <div id="adminLogList">
       ${opt.loading ? '<p class="admin-hint">불러오는 중...</p>' : renderLogList(logs || [])}
     </div>
@@ -251,7 +252,7 @@ function renderPanel(opt = {}) {
     <h3>${editingLogId ? '✏️ 기록 수정 중' : '③ 새 기록 추가'}</h3>
     <p class="admin-hint">케어 기록은 공개됩니다. 담당자·신청자의 이름이나 연락처 등 개인정보는 입력하지 마세요.</p>
     <div class="admin-field">
-      <label>날짜 *</label>
+      <label for="logDate">케어 날짜 *</label>
       <input type="date" id="logDate" value="${todayStr()}">
     </div>
     <div class="admin-field">
@@ -280,10 +281,10 @@ function renderPanel(opt = {}) {
 
 function renderLogList(logs) {
   if (!logs.length) return '<p class="admin-hint">아직 등록된 기록이 없습니다. 아래에서 첫 기록을 추가해 보세요.</p>';
-  return logs.map((l) => `
+  return window.CareLogDate.ordered(logs).map((l) => `
     <div class="admin-log-item">
       <div class="meta">
-        <div class="d">${formatDate8(l.date)} · ${LOG_TYPES[l.type] || l.type}</div>
+        <div class="d">${window.CareLogDate.label(l.date)} · ${escapeHtml(LOG_TYPES[l.type] || l.type || '기록')}</div>
         <div class="t">${escapeHtml(l.title)}</div>
         ${l.content ? `<div class="c">${escapeHtml(l.content)}</div>` : ''}
       </div>
@@ -396,12 +397,12 @@ async function saveAnimalStatus(a,val,inline) {
 
 // ---------- 로그 추가/수정/삭제 ----------
 async function submitLog() {
-  const date = document.getElementById('logDate').value.replace(/-/g, '');
+  const date = window.CareLogDate.key(document.getElementById('logDate').value);
   const type = document.getElementById('logType').value;
   const title = document.getElementById('logTitle').value.trim();
   const content = document.getElementById('logContent').value.trim();
 
-  if (!date || !title) { toast('날짜와 제목은 필수입니다.'); return; }
+  if (!date || !title) { toast('유효한 케어 날짜와 제목을 입력해 주세요.'); return; }
 
   const body = JSON.stringify({ date, type, title, content });
   try {
@@ -425,7 +426,7 @@ function startEditLog(logId) {
   if (!l) { toast('기록을 찾을 수 없습니다.'); return; }
   editingLogId = l.id;
   renderPanel();
-  document.getElementById('logDate').value = String(l.date).replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3');
+  document.getElementById('logDate').value = window.CareLogDate.forInput(l.date);
   document.getElementById('logType').value = LOG_TYPES[l.type] ? l.type : 'note';
   document.getElementById('logTitle').value = l.title || '';
   document.getElementById('logContent').value = l.content || '';
