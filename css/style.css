@@ -440,12 +440,14 @@ body {
 .admin-hint { font-size: 0.75rem; color: #94A3B8; margin-top: 6px; }
 .login-card { max-width: 380px; margin: 60px auto; background: #fff; border-radius: var(--radius); box-shadow: var(--shadow); padding: 28px; }
 .login-card h1 { font-size: 1.15rem; margin-bottom: 16px; }
-.admin-toast {
+.admin-toast, .list-toast {
   position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
   background: #1E293B; color: #fff; padding: 10px 18px; border-radius: 20px;
   font-size: 0.85rem; z-index: 2000; opacity: 0; transition: opacity 0.25s; pointer-events: none;
 }
-.admin-toast.show { opacity: 1; }
+.admin-toast.show, .list-toast.show { opacity: 1; }
+.list-toast { bottom:calc(18px + env(safe-area-inset-bottom, 0px)); width:max-content; max-width:90vw; text-align:center; }
+.detail-list-note { padding:.5rem .75rem; margin-bottom:.75rem; color:#7c2d12; background:#fff7ed; border-radius:.5rem; }
 .footer-admin-link { color: #CBD5E1; text-decoration: none; }
 .footer-admin-link:hover { color: #fff; }
 

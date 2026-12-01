@@ -14,7 +14,8 @@ let modalImageIndex = 0;
 let extraImagesCache = new Map();
 let activeAnimal = null; // 목록이 재정렬되어도 열린 모달은 같은 개체를 참조한다.
 let currentLogs = null;            // 상세 모달의 케어 로그 (null = 로딩중)
-const logsCache = new Map();
+const logsCache = new Map(), logsInflight = new Map();
+let detailRevision = 0; // 같은 개체를 닫았다 다시 열거나, 더 새 스냅샷이 도착한 경우도 구별한다.
 
 let pointerStartX = 0;
 let pointerStartY = 0;
@@ -150,16 +151,7 @@ window.handleImgError = function (img) {
 };
 
 document.addEventListener('DOMContentLoaded', () => {
-  // 해외 기기·Render 서버의 시간대와 무관하게 같은 한국 날짜 범위를 쓴다.
-  const day = new Date(Date.now() + 9 * 3600_000), from = new Date(day);
-  from.setUTCFullYear(from.getUTCFullYear() - 1);
-  if (from.getUTCMonth() !== day.getUTCMonth()) from.setUTCDate(0);
-  document.getElementById('endde').value = day.toISOString().slice(0, 10);
-  document.getElementById('bgnde').value = from.toISOString().slice(0, 10);
-  defaultFilterDates = {
-    bgnde: document.getElementById('bgnde').value,
-    endde: document.getElementById('endde').value
-  };
+  setDefaultListDates();
 
   // 딥링크: /a/:id 로 진입한 경우 서버가 심어준 __CARELINK_BOOT__ 사용(P0-2),
   //          기존 #detail/... 해시 링크도 그대로 동작한다(호환 유지)
@@ -186,6 +178,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   ['bgnde', 'endde'].forEach((id) => {
     document.getElementById(id).addEventListener('change', () => {
+      customDateRange = true;
       currentPage = 1;
       searchAnimals(false);
     });
@@ -230,10 +223,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // 머문 시간 집계 — 페이지 숨김/닫힘 시점에 확정 전송 (P1-1)
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushDwell();
-  });
+  setupResumeEvents();
   window.addEventListener('pagehide', flushDwell);
 });
 
@@ -324,6 +314,8 @@ function openDetailByShareId(shareId, opts = {}) {
 function handlePopState() {
   const id = parseDetailHash();
   if (id) {
+    // bfcache 복원 직후 같은 상세의 popstate가 연달아 와도 재열람으로 처리하지 않는다.
+    if (isModalOpen && activeAnimal && id === (activeAnimal.shareId || getShareId(activeAnimal))) return;
     if (allAnimals.length === 0) {
       pendingDetailId = id;
       pendingDetailSource = 'history';
@@ -345,7 +337,60 @@ function upkindFromStatsFilter(statsFilter) {
 
 const LIST_CACHE_KEY = 'gs_list_v1';
 const LIST_TTL = 6 * 3600_000;
-let listRequest = 0, hasPaintedList = false;
+const REFRESH_AFTER_MS = 2 * 60 * 1000;
+let lastListFetchAt = null; // 캐시 선표시·실패는 성공한 네트워크 조회가 아니다.
+let listRequest = 0, listPending = false, hasPaintedList = false, customDateRange = false;
+let listToastTimer;
+
+function setDefaultListDates() {
+  const day = new Date(Date.now() + 9 * 3600_000), from = new Date(day);
+  from.setUTCFullYear(from.getUTCFullYear() - 1);
+  if (from.getUTCMonth() !== day.getUTCMonth()) from.setUTCDate(0);
+  defaultFilterDates = {bgnde:from.toISOString().slice(0, 10), endde:day.toISOString().slice(0, 10)};
+  for (const [id, value] of Object.entries(defaultFilterDates)) {
+    const input = document.getElementById(id);
+    if (input.value !== value) input.value = value;
+  }
+}
+function setupResumeEvents() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushDwell();
+    else if (document.visibilityState === 'visible') refreshIfStale('visible');
+  });
+  window.addEventListener('pageshow', e => { if (e.persisted) refreshIfStale('bfcache'); });
+  window.addEventListener('online', () => refreshIfStale('online'));
+}
+function listSignature() {
+  // 이 비교값은 현재 탭의 메모리에서만 쓴다. 통계로 보내거나 캐시에 기록하지 않는다.
+  return JSON.stringify(allAnimals.map(a => [
+    getDesertionNo(a), a.customStatus || '', a.updTm || '', a.popfile1 || '', a.logCount || 0
+  ]));
+}
+function showToast(message) {
+  const el = document.getElementById('listUpdateToast');
+  if (!el) return;
+  clearTimeout(listToastTimer);
+  el.textContent = message;
+  el.classList.add('show');
+  listToastTimer = setTimeout(() => {
+    el.classList.remove('show');
+    el.textContent = '';
+  }, 3000);
+}
+async function refreshIfStale(reason) {
+  if (listPending || navigator.onLine === false) return;
+  // 숨은 탭에서 연결만 돌아온 경우에는 실제로 화면을 볼 때 한 번 조회한다.
+  if (reason === 'online' && document.visibilityState === 'hidden') return;
+  if (lastListFetchAt !== null && Date.now() - lastListFetchAt < REFRESH_AFTER_MS) return;
+  // 자정 넘게 떠 있던 기본 '최근 1년'만 이동한다. 직접 고른 날짜·축종·상태는 그대로 둔다.
+  if (!customDateRange && defaultFilterDates && listScope(listDates()) === 'recent-year') setDefaultListDates();
+  const before = listSignature();
+  const request = searchAnimals(false), serial = listRequest;
+  if (await request && serial === listRequest && before !== listSignature()) {
+    showToast('새 정보로 업데이트했어요');
+  }
+}
+
 function listDates() {
   return { bgnde:document.getElementById('bgnde').value, endde:document.getElementById('endde').value };
 }
@@ -385,37 +430,20 @@ function writeListCache(items, dates = listDates()) {
   try { localStorage.setItem(LIST_CACHE_KEY, JSON.stringify({t:Date.now(), items:items.map(cachedCard), scope:listScope(dates)})); }
   catch (_) { /* 사생활 보호 모드·용량 초과는 화면 동작에 영향 없음 */ }
 }
+function keepListPosition(paint) {
+  const x = window.scrollX, y = window.scrollY;
+  paint();
+  if (hasPaintedList && (x !== window.scrollX || y !== window.scrollY)) window.scrollTo({left:x, top:y, behavior:'instant'});
+}
 function applyList(items) {
-  const x = window.scrollX, y = window.scrollY, preserve = hasPaintedList;
-  allAnimals = items;
-  currentPage = Math.min(currentPage, Math.max(1, Math.ceil(getFilteredAnimals().length / ITEMS_PER_PAGE)));
-  updateStatsActiveCard(); updateStats(); updateStatusChips(); renderPage(false);
-  // 오래된 캐시에서 연 모달도 연락처 등 최신 공개 정보로 갱신하되, 갤러리 DOM·선택·히스토리는 건드리지 않는다.
-  if (isModalOpen && activeAnimal) {
-    const key = a=>getDesertionNo(a)||a?.noticeNo;
-    const fresh=items.find(a=>key(a) && key(a)===key(activeAnimal));
-    const details=document.querySelector('#modalBody .modal-detail');
-    if(fresh && details){
-      // 개체 참조는 유지하되 새 응답에서 제거된 항목(예: 문의 전화)도 화면에서 지운다.
-      for (const k of Object.keys(activeAnimal)) if (!Object.prototype.hasOwnProperty.call(fresh,k)) delete activeAnimal[k];
-      Object.assign(activeAnimal,fresh);
-      const scroller=details.closest('.modal-content'), top=scroller?.scrollTop;
-      const notice=activeAnimal.noticeSdt&&activeAnimal.noticeEdt?`${formatDate(activeAnimal.noticeSdt)} ~ ${formatDate(activeAnimal.noticeEdt)}`:'정보 없음';
-      details.outerHTML=modalDetailHtml(activeAnimal,formatKind(activeAnimal.kindFullNm||activeAnimal.kindNm||activeAnimal.kindCd),
-        systemStateText(activeAnimal),notice);
-      syncInstaSection(activeAnimal);
-      if(scroller && top!=null)scroller.scrollTop=top;
-    }else if(!fresh){
-      // 성공한 새 목록에서 빠진 개체의 이전 전화 링크·게시물·재생 프레임은 남기지 않는다.
-      delete activeAnimal.instagramUrl;
-      delete activeAnimal.careTel; delete activeAnimal.shelterContactId;
-      const field=details?.querySelector('[data-shelter-phone]');
-      if(field)field.innerHTML=shelterPhoneHtml(activeAnimal);
-      syncInstaSection(activeAnimal);
-    }
-  }
+  keepListPosition(() => {
+    document.getElementById('listNotice').hidden = true;
+    allAnimals = items;
+    currentPage = Math.min(currentPage, Math.max(1, Math.ceil(getFilteredAnimals().length / ITEMS_PER_PAGE)));
+    updateStatsActiveCard(); updateStats(); updateStatusChips(); renderPage(false);
+    refreshOpenDetail();
+  });
   hasPaintedList = true;
-  if (preserve && (x !== window.scrollX || y !== window.scrollY)) window.scrollTo({left:x, top:y, behavior:'instant'});
   // 오래된 캐시에 QR 개체가 없으면 ID를 지우지 않고 새 목록이 올 때 한 번 더 찾는다.
   if (!isModalOpen && pendingDetailId && openDetailByShareId(pendingDetailId, {pushHistory:false, source:pendingDetailSource || 'link'})) {
     pendingDetailId = null; pendingDetailSource = null;
@@ -423,27 +451,33 @@ function applyList(items) {
 }
 async function searchAnimals(forceRefresh = false) {
   const serial = ++listRequest, dates = listDates();
+  listPending = true;
   const notice = document.getElementById('listNotice');
-  notice.hidden = true;
-  if (!hasPaintedList) showLoading(true);
+  if (!hasPaintedList) { notice.hidden = true; showLoading(true); }
   if (forceRefresh) setSearchBtnLoading(true);
   try {
     const params = new URLSearchParams(dates);
     const res = await fetch(`${API_BASE}/animals?${params}`, {cache:forceRefresh ? 'no-store' : 'no-cache'});
     if (!res.ok) throw new Error('목록 요청 실패');
     const {items} = await res.json();
-    if (serial !== listRequest || !Array.isArray(items)) return;
+    if (serial !== listRequest) return false;
+    if (!Array.isArray(items) || items.some(a=>!a || (!getDesertionNo(a) && !a.noticeNo))) throw new Error('목록 응답 오류');
     applyList(items);
+    lastListFetchAt = Date.now();
     // 렌더를 먼저 예약하고, 큰 JSON 직렬화·localStorage 쓰기는 그 뒤로 미룬다.
     const save = () => { if (serial === listRequest) writeListCache(items, dates); };
     if ('requestIdleCallback' in window) window.requestIdleCallback(save, {timeout:500}); else setTimeout(save,0);
+    return true;
   } catch (_) {
-    if (serial !== listRequest) return;
-    notice.classList.toggle('cached-warning', hasPaintedList);
-    notice.textContent = hasPaintedList ? '새 목록을 받지 못해 마지막으로 불러온 목록을 표시합니다.' : '목록을 준비 중입니다. 잠시 후 다시 시도해 주세요.';
-    notice.hidden = false;
+    if (serial !== listRequest) return false;
+    keepListPosition(() => {
+      notice.classList.toggle('cached-warning', hasPaintedList);
+      notice.textContent = hasPaintedList ? '새 목록을 받지 못해 마지막으로 불러온 목록을 표시합니다.' : '목록을 준비 중입니다. 잠시 후 다시 시도해 주세요.';
+      notice.hidden = false;
+    });
+    return false;
   } finally {
-    if (serial === listRequest) { showLoading(false); setSearchBtnLoading(false); }
+    if (serial === listRequest) { listPending=false; showLoading(false); setSearchBtnLoading(false); }
   }
 }
 
@@ -624,35 +658,29 @@ function mergeAllImagesSmart(baseImages, extraRawUrls) {
   return merged.slice(0, MAX_GALLERY_IMAGES).map((img, i) => ({ ...img, num: i + 1 }));
 }
 
-async function fetchExtraImages(desertionNo) {
-  if (!desertionNo) return [];
-  const key = String(desertionNo);
-
-  // 양수 결과만 잠시 재사용한다. 빈 결과는 다음 열람에서 다시 확인한다.
-  const hit = extraImagesCache.get(key);
-  if (hit && Date.now() - hit.at < 60_000) return hit.images;
-  if (extraImagesInflight.has(key)) return extraImagesInflight.get(key);
-
-  // refresh 를 강제하지 않는다 — 서버의 크롤링 캐시를 사용한다.
-  const q = new URLSearchParams({ desertionNo: key });
-  const job = (async () => {
-    try {
-      const response = await fetch(`${API_BASE}/detail-images?${q}`, { cache: 'no-store' });
-      if (!response.ok) throw new Error(`detail-images ${response.status}`);
-      const result = await response.json();
-      const images = Array.isArray(result.images) ? result.images : [];
-      if (images.length) extraImagesCache.set(key, {at:Date.now(), images});
-      else extraImagesCache.delete(key); // 작업 도중이었으면 다음 열람에서 새 결과를 읽는다.
-      return images;
-    } catch (_) {
-      return [];
-    } finally {
-      extraImagesInflight.delete(key);
+// 강제 재검증은 브라우저 메모리만 우회한다. 두 API 모두 서버 스냅샷/기록을 읽을 뿐이다.
+// 실패(null)와 정상적인 빈 배열을 구분하고 늦은 응답이 더 새 캐시를 덮지 못하게 한다.
+function readDetailArray(key, url, field, cache, flights, ttl, fresh) {
+  const hit=cache.get(key);
+  if (!fresh && flights.has(key)) return flights.get(key);
+  if (!fresh && hit && Date.now()-hit.at < ttl) return Promise.resolve(hit.rows);
+  const job=Promise.resolve().then(async()=>{
+    const res=await fetch(url,{cache:'no-store'});
+    if (!res.ok) throw new Error('상세 조회 실패');
+    const rows=(await res.json())[field];
+    if (!Array.isArray(rows) || rows.some(r=>field==='images' ? typeof r!=='string' : !r || typeof r!=='object')) throw new Error('상세 응답 오류');
+    if (flights.get(key)===job) {
+      if (field==='images' && !rows.length) cache.delete(key); // 다음 열람에서 추가 사진을 다시 확인
+      else cache.set(key,{at:Date.now(),rows});
     }
-  })();
-
-  extraImagesInflight.set(key, job);
+    return rows;
+  }).catch(()=>null).finally(()=>{ if (flights.get(key)===job) flights.delete(key); });
+  flights.set(key,job);
   return job;
+}
+function fetchExtraImages(key, fresh=false) {
+  const q=new URLSearchParams({desertionNo:key});
+  return readDetailArray(key,`${API_BASE}/detail-images?${q}`,'images',extraImagesCache,extraImagesInflight,60_000,fresh);
 }
 
 // 카드 대표 이미지 — w=400(기본) / 800(고해상도) (P0-4)
@@ -1001,20 +1029,8 @@ function showModalImageByIndex(index) {
 // ==============================================================
 // 🆕 케어 타임라인
 // ==============================================================
-async function fetchAnimalLogs(desertionNo) {
-  if (!desertionNo) return [];
-  const key = String(desertionNo);
-  const cached = logsCache.get(key);
-  if (cached && Date.now() - cached.t < 30 * 1000) return cached.logs;
-  try {
-    const response = await fetch(`${API_BASE}/animals/${encodeURIComponent(key)}/logs`, { cache: 'no-store' });
-    const data = await response.json();
-    const logs = Array.isArray(data.logs) ? data.logs : [];
-    logsCache.set(key, { t: Date.now(), logs });
-    return logs;
-  } catch (_) {
-    return [];
-  }
+function fetchAnimalLogs(key, fresh=false) {
+  return readDetailArray(key,`${API_BASE}/animals/${encodeURIComponent(key)}/logs`,'logs',logsCache,logsInflight,30_000,fresh);
 }
 
 // API 기본정보(입소·공고)로 자동 항목을 만들고, 관리자 로그와 합쳐 최신순 정렬
@@ -1051,7 +1067,7 @@ function buildTimelineEntries(animal, logs) {
 
 function timelineHtml(animal, logs) {
   const loading = logs === null;
-  const count = animal.logCount || 0;
+  const count = logs?.length ?? animal.logCount ?? 0;
 
   let bodyHtml;
   if (loading) {
@@ -1097,6 +1113,7 @@ async function showDetail(index, opts = {}) {
   const animal = allAnimals[index];
   if (!animal) return;
 
+  const revision=++detailRevision;
   activeAnimal = animal;
   if (!opts.source || opts.source === 'list') { pendingDetailId = null; pendingDetailSource = null; }
 
@@ -1115,9 +1132,7 @@ async function showDetail(index, opts = {}) {
   modalImages = mergeAllImagesSmart(baseImages, []);
   modalImageIndex = 0; pointerActive = false; swipeLocked = null; pointerDeltaX = 0;
   currentLogs = null;
-  const today = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0,10).replace(/-/g,'');
-  const mayHaveExtras = !!desertionNo && String(animal.noticeEdt || '').replace(/-/g,'') >= today &&
-    (!animal.noticeSdt || String(animal.noticeSdt).replace(/-/g,'') <= today) && baseImages.length <= 2;
+  const mayHaveExtras = expectsExtraImages(animal,baseImages);
   isModalGalleryLoading = mayHaveExtras && !extraImagesCache.has(desertionNo);
 
   const noticePeriod = (animal.noticeSdt && animal.noticeEdt) ? `${formatDate(animal.noticeSdt)} ~ ${formatDate(animal.noticeEdt)}` : '정보 없음';
@@ -1146,30 +1161,106 @@ async function showDetail(index, opts = {}) {
   const filters = activeFilterSummary();
   if (filters) track('filter_used', desertionNo, filters);
 
-  if (desertionNo) {
-    // 사진과 로그를 독립 반영한다. 느린 크롤링이 로그 표시를 막거나, 완료 시점에
-    // 모달 전체를 재렌더해 사용자가 선택한 사진을 1번으로 되돌리지 않는다.
-    if (mayHaveExtras) fetchExtraImages(desertionNo).then((extraUrls) => {
-      if (!isModalOpen || activeAnimal !== animal) return;
+  loadDetailResources(animal, revision, baseImages, mayHaveExtras, false);
+}
 
-      const hadImages = modalImages.length > 0;
-      const selectedRawUrl = modalImages[modalImageIndex]?.rawUrl;
-      modalImages = mergeAllImagesSmart(baseImages, extraUrls);
-      const preservedIndex = modalImages.findIndex((img) => img.rawUrl === selectedRawUrl);
-      modalImageIndex = preservedIndex >= 0 ? preservedIndex : Math.max(0, Math.min(modalImageIndex, modalImages.length - 1));
-      isModalGalleryLoading = false;
-      // 추가 사진만 뒤늦게 생긴 경우에도 갤러리만 만들고 재생 중인 영상은 유지한다.
-      if (!hadImages && modalImages.length) renderModalContent(animal, kindTitle, stateText, noticePeriod, true);
-      else refreshModalGalleryControls();
-    });
-
-    fetchAnimalLogs(desertionNo).then((logs) => {
-      if (!isModalOpen || activeAnimal !== animal) return;
-      currentLogs = logs;
-      const timeline = document.querySelector('.timeline-section');
-      if (timeline) timeline.outerHTML = timelineHtml(animal, currentLogs);
-    });
+function detailKey(a) { return getDesertionNo(a) || String(a?.noticeNo || '').trim(); }
+function expectsExtraImages(animal, base) {
+  const today=new Date(Date.now()+9*3600_000).toISOString().slice(0,10).replace(/-/g,'');
+  return !!getDesertionNo(animal) && base.length<=2 && String(animal.noticeEdt || '').replace(/-/g,'')>=today &&
+    (!animal.noticeSdt || String(animal.noticeSdt).replace(/-/g,'')<=today);
+}
+// 네트워크 요청 전이 아니라 DOM을 바꾸기 직전에 읽는다. 기다리며 스크롤한 위치도 보존한다.
+function keepModalPosition(paint) {
+  const pane=document.querySelector('#modal .modal-content');
+  const detail=document.querySelector('#modalBody > .modal-detail');
+  const strip=()=>document.querySelector('#modalBody .modal-thumb-strip');
+  const top=pane?.scrollTop, inner=detail?.scrollTop, left=strip()?.scrollLeft;
+  paint();
+  if (detail && inner!==detail.scrollTop) detail.scrollTop=inner;
+  if (pane && top!==pane.scrollTop) pane.scrollTop=top;
+  const next=strip(); if (next && left!=null && next.scrollLeft!==left) next.scrollLeft=left;
+}
+function existingExtras() { return modalImages.filter(p=>p.isExtra).map(p=>p.rawUrl); }
+function updateGallery(base, extras, loading=false) {
+  const previous=modalImages, selected=previous[modalImageIndex]?.rawUrl;
+  const next=mergeAllImagesSmart(base,extras);
+  const same=previous.length===next.length && previous.every((p,i)=>p.rawUrl===next[i].rawUrl && p.isExtra===next[i].isExtra);
+  if (same && loading===isModalGalleryLoading) return;
+  const i=next.findIndex(p=>p.rawUrl===selected);
+  modalImages=next; modalImageIndex=i>=0 ? i : Math.max(0,Math.min(modalImageIndex,next.length-1));
+  isModalGalleryLoading=loading;
+  if (i>=0) { refreshModalGalleryControls(); return; } // 보고 있던 사진/메인 DOM 유지
+  // 선택한 사진이 사라지거나 처음 생겼을 때만 갤러리를 교체한다. 영상·상세·히스토리는 건드리지 않는다.
+  const gallery=document.querySelector('#modalBody > .modal-gallery-wrapper');
+  if (gallery) {
+    resetGalleryPointer(); ++modalImageLoadToken;
+    gallery.outerHTML=modalGalleryHtml(); setupModalImageNavigation();
   }
+}
+function loadDetailResources(animal, revision, base, extrasEligible, fresh) {
+  const current=()=>isModalOpen && revision===detailRevision && activeAnimal===animal;
+  // 추가 사진과 케어 기록은 서로 기다리지 않는다. 새 열람/화면 복귀 이후의 다른 응답은 무시한다.
+  if (extrasEligible) fetchExtraImages(getDesertionNo(animal),fresh).then(urls=>{
+    if (current()) keepModalPosition(()=>updateGallery(base,urls ?? existingExtras()));
+  });
+  const key=detailKey(animal);
+  if (key) fetchAnimalLogs(key,fresh).then(logs=>{
+    if (!current()) return;
+    if (logs === null) {
+      if (currentLogs===null) {
+        const hint=document.querySelector('#modalBody .timeline-loading');
+        if (hint) keepModalPosition(() => { hint.textContent='케어 기록을 불러오지 못했습니다.'; });
+      }
+      return;
+    }
+    if (JSON.stringify(currentLogs)===JSON.stringify(logs)) return;
+    currentLogs=logs;
+    const timeline=document.querySelector('#modalBody .timeline-section');
+    if (timeline) keepModalPosition(()=>{ timeline.outerHTML=timelineHtml(animal,logs); });
+  });
+}
+function refreshOpenDetail() {
+  if (!isModalOpen || !activeAnimal) return;
+  const revision=++detailRevision, key=detailKey(activeAnimal);
+  const fresh=allAnimals.find(a=>key && detailKey(a)===key);
+  const detail=document.querySelector('#modalBody > .modal-detail');
+  if (!detail) return;
+  if (!fresh) {
+    // 조회 범위에서 빠졌다고 입양 등으로 단정하지 않는다. 다른 개체로 전환하지 않고 이전 연락처는 거둔다.
+    activeAnimal={...activeAnimal,careTel:null,shelterContactId:null,instagramUrl:null};
+    keepModalPosition(()=>{
+      detail.querySelector('.detail-list-note').hidden=false;
+      const phone=detail.querySelector('[data-shelter-phone]'); if (phone) phone.innerHTML=shelterPhoneHtml(activeAnimal);
+      syncInstaSection(activeAnimal);
+      isModalGalleryLoading=false; document.querySelector('#modalBody .modal-gallery-loading')?.remove();
+      const hint=detail.querySelector('.timeline-loading'); if (hint) hint.textContent='현재 목록에서 케어 기록을 확인할 수 없습니다.';
+    });
+    return;
+  }
+  const wasMissing = !detail.querySelector('.detail-list-note').hidden;
+  const fieldsChanged = wasMissing || JSON.stringify(activeAnimal) !== JSON.stringify(fresh);
+  activeAnimal = fresh;
+  const base = extractAllImages(fresh), eligible = expectsExtraImages(fresh, base);
+  for (const p of base) {
+    const old=modalImages.find(x=>x.rawUrl===p.rawUrl && x.cardPhoto);
+    if (old) { p.cardPhoto=old.cardPhoto; p.previewUrl=old.previewUrl; }
+  }
+  keepModalPosition(()=>{
+    // 같은 내용이면 읽던 DOM을 그대로 둔다. 바뀌어도 스크롤 컨테이너·같은 게시물의 플레이어는 유지한다.
+    if (fieldsChanged) {
+      const kind = formatKind(fresh.kindFullNm || fresh.kindNm || fresh.kindCd);
+      const period = fresh.noticeSdt && fresh.noticeEdt ? `${formatDate(fresh.noticeSdt)} ~ ${formatDate(fresh.noticeEdt)}` : '정보 없음';
+      detail.innerHTML = modalDetailInnerHtml(fresh, kind, systemStateText(fresh), period);
+      syncInstaSection(fresh);
+    }
+    const selected = modalImages[modalImageIndex];
+    // 선택한 원본이 추가 사진으로 옮겨졌을 수도 있다. 이때만 두 목록이 합쳐질 때까지 선택을 유지한다.
+    if (!eligible || !selected || selected.isExtra || base.some(p => p.rawUrl === selected.rawUrl)) {
+      updateGallery(base, eligible ? existingExtras() : [], eligible && isModalGalleryLoading);
+    }
+  });
+  loadDetailResources(fresh,revision,base,eligible,true);
 }
 
 function modalThumbStripHtml(images, safeIndex) {
@@ -1211,6 +1302,7 @@ function refreshModalGalleryControls() {
   if (!wrapper || !mainBox) return;
 
   const multiple = modalImages.length > 1;
+  if (pointerActive && !multiple) resetGalleryPointer(mainBox);
   mainBox.classList.toggle('has-multiple', multiple);
   mainBox.querySelectorAll('.modal-nav-hint').forEach((hint) => hint.remove());
   if (multiple) mainBox.insertAdjacentHTML('beforeend', modalNavigationHintsHtml());
@@ -1332,7 +1424,7 @@ function onInstaPlayerMessage(event) {
   }
 }
 
-function renderModalContent(animal, kindTitle, stateText, noticePeriod, galleryOnly=false) {
+function modalGalleryHtml() {
   const images = modalImages;
   const safeIndex = Math.min(modalImageIndex, Math.max(0, images.length - 1));
   modalImageIndex = safeIndex;
@@ -1352,13 +1444,13 @@ function renderModalContent(animal, kindTitle, stateText, noticePeriod, galleryO
       </div>
     `;
   } else {
-    galleryHtml = `<div class="modal-gallery-wrapper"><div class="modal-main-image-box"><img src="${PLACEHOLDER_SVG}" alt="사진 미등록"></div></div>`;
+    galleryHtml = `<div class="modal-gallery-wrapper"><div class="modal-main-image-box"><img src="${PLACEHOLDER_SVG}" alt="사진 미등록"></div>${modalGalleryLoadingHtml()}</div>`;
   }
 
-  const body=document.getElementById('modalBody');
-  const old=galleryOnly && body.querySelector('.modal-gallery-wrapper');
-  if(old)old.outerHTML=galleryHtml;
-  else body.innerHTML=galleryHtml + instaSectionHtml(animal) + modalDetailHtml(animal,kindTitle,stateText,noticePeriod);
+  return galleryHtml;
+}
+function renderModalContent(animal, kindTitle, stateText, noticePeriod) {
+  document.getElementById('modalBody').innerHTML=modalGalleryHtml() + instaSectionHtml(animal) + modalDetailHtml(animal,kindTitle,stateText,noticePeriod);
   setupModalImageNavigation();
 }
 
@@ -1372,6 +1464,9 @@ function shelterPhoneHtml(animal) {
 }
 
 function modalDetailHtml(animal,kindTitle,stateText,noticePeriod) {
+  return `<div class="modal-detail">${modalDetailInnerHtml(animal,kindTitle,stateText,noticePeriod)}</div>`;
+}
+function modalDetailInnerHtml(animal,kindTitle,stateText,noticePeriod) {
   const contact = window.CarelinkShelterContact?.registered(animal);
   const badge = badgeFor(animal);
   const stateValue = isCustomStatus(animal.customStatus)
@@ -1379,7 +1474,7 @@ function modalDetailHtml(animal,kindTitle,stateText,noticePeriod) {
     : `<span style="font-weight:bold; color:${badge.color};">${stateText}</span>`;
 
   return `
-    <div class="modal-detail">
+      <p class="detail-list-note" role="status" hidden>현재 조회 목록에 없어 마지막으로 확인한 정보를 표시합니다.</p>
       <div class="modal-title-row">
         <h2>${escapeHtml(animal.noticeNo || '공고')} (${escapeHtml(kindTitle)})</h2>
         <div class="modal-title-actions">
@@ -1420,7 +1515,6 @@ function modalDetailHtml(animal,kindTitle,stateText,noticePeriod) {
           <i class="fas fa-chevron-right insta-arrow"></i>
         </a>
       </div>
-    </div>
   `;
 }
 
@@ -1477,6 +1571,7 @@ function closeModal(options = {}) {
   isModalOpen = false;
   modalHistoryPushed = false;
   activeAnimal = null;
+  ++detailRevision;
   modalImages = [];
   modalImageIndex = 0;
   modalImageLoadToken++;
