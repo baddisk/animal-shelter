@@ -48,14 +48,8 @@ const SHELTER_LOGO_SRC = '/logo.svg';
 // ==============================================================
 // 🆕 상태 오버레이 + 케어 타임라인
 // ==============================================================
-const CUSTOM_STATUS = {
-  foster:   { label: '🏡 임시보호중', cls: 'badge-foster',   color: '#8B5CF6' },
-  adopting:  { label: '🤝 입양상담중', cls: 'badge-adopting', color: '#EC4899' },
-  confirmed: { label: '✅ 입양확정',   cls: 'badge-confirmed', color: '#1D4ED8' }
-};
-
 function isCustomStatus(value) {
-  return Object.prototype.hasOwnProperty.call(CUSTOM_STATUS, value);
+  return careStatusKey(value) !== 'none';
 }
 
 const LOG_TYPES = {
@@ -67,7 +61,7 @@ const LOG_TYPES = {
   care:     { label: '케어·일상', icon: '🐾', color: '#64748B' },
   foster:   { label: '임시보호',  icon: '🏡', color: '#F97316' },
   adopting: { label: '입양 진행', icon: '🤝', color: '#EC4899' }, // 과거 기록의 종류는 그대로 보존
-  confirmed: { label: '입양확정',  icon: '✅', color: '#1D4ED8' },
+  confirmed: { label: CUSTOM_STATUS.confirmed.label, icon: '✅', color: CUSTOM_STATUS.confirmed.color },
   note:     { label: '소식',      icon: '📝', color: '#14B8A6' }
 };
 
@@ -136,14 +130,16 @@ function activeFilterSummary() {
 }
 
 // 카드/상세 뱃지: 보호소가 지정한 임시보호·입양 단계가 API 상태보다 우선
+function systemStateText(animal) {
+  return (animal.processState || '').includes('공고') ? '📢 공고중' : CUSTOM_STATUS.none.label;
+}
 function badgeFor(animal) {
-  if (isCustomStatus(animal.customStatus)) {
-    const m = CUSTOM_STATUS[animal.customStatus];
-    return { text: m.label, cls: m.cls, color: m.color };
+  const key=careStatusKey(animal.customStatus);
+  if(key==='none' && (animal.processState || '').includes('공고')) {
+    return {text:systemStateText(animal), cls:'badge-notice', color:'#F59E0B'};
   }
-  return (animal.processState || '').includes('공고')
-    ? { text: '📢 공고중', cls: 'badge-notice', color: '#F59E0B' }
-    : { text: '🏠 보호중', cls: 'badge-protect', color: '#10B981' };
+  const {label,cls,color}=CUSTOM_STATUS[key];
+  return {text:label,cls,color};
 }
 
 window.handleImgError = function (img) {
@@ -170,6 +166,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const bootId = window.__CARELINK_BOOT__ || null;
   pendingDetailId = bootId || parseDetailHash();
   pendingDetailSource = bootId ? 'link' : 'hash';
+  setupStatusFilterEvents(); // 캐시된 카드의 수를 표시하기 전에 필터 칩부터 만든다.
   const cached = readListCache();
   if (cached !== null) applyList(cached);
   searchAnimals(false);
@@ -195,7 +192,6 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   setupStatsFilterEvents();
-  setupStatusFilterEvents();
   setupInfiniteScroll();
   setupTopButton();
 
@@ -406,7 +402,7 @@ function applyList(items) {
       const scroller=details.closest('.modal-content'), top=scroller?.scrollTop;
       const notice=activeAnimal.noticeSdt&&activeAnimal.noticeEdt?`${formatDate(activeAnimal.noticeSdt)} ~ ${formatDate(activeAnimal.noticeEdt)}`:'정보 없음';
       details.outerHTML=modalDetailHtml(activeAnimal,formatKind(activeAnimal.kindFullNm||activeAnimal.kindNm||activeAnimal.kindCd),
-        (activeAnimal.processState||'').includes('공고')?'📢 공고중':'🏠 보호중',notice);
+        systemStateText(activeAnimal),notice);
       syncInstaSection(activeAnimal);
       if(scroller && top!=null)scroller.scrollTop=top;
     }else if(!fresh){
@@ -483,9 +479,16 @@ function setupStatsFilterEvents() {
   });
 }
 
+function statusCountId(key) { return 'cnt'+key[0].toUpperCase()+key.slice(1); }
+function publicCareFiltersHtml() {
+  return Object.values(CUSTOM_STATUS).filter(s=>s.value!==null).map(({value,label})=>
+    `<button type="button" class="status-chip chip-${value}" data-status="${value}">${label} <em id="${statusCountId(value)}">0</em></button>`).join('');
+}
 function setupStatusFilterEvents() {
   const wrap = document.getElementById('statusFilter');
   if (!wrap) return;
+  const slot=wrap.querySelector('#careFilterSlot');
+  if(slot){slot.insertAdjacentHTML('beforebegin',publicCareFiltersHtml());slot.remove();}
   wrap.querySelectorAll('.status-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
       currentStatusFilter = chip.dataset.status || 'all';
@@ -497,15 +500,15 @@ function setupStatusFilterEvents() {
 }
 
 function updateStatusChips() {
-  const counts = { all: allAnimals.length, foster: 0, adopting: 0, confirmed: 0, news: 0 };
+  const counts = {all:allAnimals.length, news:0};
+  for(const {value} of Object.values(CUSTOM_STATUS))if(value!==null)counts[value]=0;
   allAnimals.forEach((a) => {
     if (isCustomStatus(a.customStatus)) counts[a.customStatus]++;
     if ((a.logCount || 0) > 0) counts.news++;
   });
-  const map = { all: 'cntAll', foster: 'cntFoster', adopting: 'cntAdopting', confirmed: 'cntConfirmed', news: 'cntNews' };
-  Object.entries(map).forEach(([key, id]) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = counts[key];
+  Object.entries(counts).forEach(([key, count]) => {
+    const el = document.getElementById(statusCountId(key));
+    if (el) el.textContent = count;
   });
 }
 
@@ -1097,7 +1100,7 @@ async function showDetail(index, opts = {}) {
   activeAnimal = animal;
   if (!opts.source || opts.source === 'list') { pendingDetailId = null; pendingDetailSource = null; }
 
-  const stateText = (animal.processState || '').includes('공고') ? '📢 공고중' : '🏠 보호중';
+  const stateText = systemStateText(animal);
   const baseImages = extractAllImages(animal);
   const cardPhoto = readReadyCardPhoto(opts.card, animal, baseImages[0]);
   if (cardPhoto) {
@@ -1371,7 +1374,7 @@ function shelterPhoneHtml(animal) {
 function modalDetailHtml(animal,kindTitle,stateText,noticePeriod) {
   const contact = window.CarelinkShelterContact?.registered(animal);
   const badge = badgeFor(animal);
-  const stateValue = animal.customStatus
+  const stateValue = isCustomStatus(animal.customStatus)
     ? `<span style="font-weight:bold; color:${badge.color};">${badge.text}</span> <span class="state-api-sub">(시스템: ${escapeHtml(stateText)})</span>`
     : `<span style="font-weight:bold; color:${badge.color};">${stateText}</span>`;
 

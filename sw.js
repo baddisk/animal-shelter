@@ -13,6 +13,7 @@ const PRECACHE = [
   '/index.html',
   `/css/style.css?v=${VERSION}`,
   `/js/shelterContact.js?v=${VERSION}`,
+  `/js/careStatus.js?v=${VERSION}`,
   `/js/careLogDate.js?v=${VERSION}`,
   `/js/instagramPost.js?v=${VERSION}`,
   `/js/app.js?v=${VERSION}`,

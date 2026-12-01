@@ -69,7 +69,7 @@ test('모의 MongoDB: 게시물 필드 하나만 쓰고 다른 케어 저장이 
 });
 test('공개 UI: 주소 없는 개체는 섹션 없음, 카드 캐시는 정규 주소만, 갤러리 아래 버튼/링크만 초기 출력',async()=>{
   const win={},body={innerHTML:''},ctx=vm.createContext({window:win,URL,document:{addEventListener(){},getElementById:()=>body}});
-  for(const file of ['instagramPost.js','app.js'])new vm.Script(await fs.readFile(path.join(__dirname,'../js',file),'utf8')).runInContext(ctx);
+  for(const file of ['careStatus.js','instagramPost.js','app.js'])new vm.Script(await fs.readFile(path.join(__dirname,'../js',file),'utf8')).runInContext(ctx);
   assert.equal(ctx.instaSectionHtml({}), '');assert.equal(ctx.instaSectionHtml({instagramUrl:base+'/profile/'}),'');
   const a={noticeNo:'test-only',customStatus:null,instagramUrl:post+q};
   const html=ctx.instaSectionHtml(a);assert.match(html,/영상으로 만나기/);assert.match(html,/▶ 영상 보기/);assert.match(html,/인스타그램 앱에서 보기/);
@@ -85,7 +85,7 @@ test('기존 SDK가 있으면 버튼을 누른 뒤 그 SDK로 v14 게시물 하�
   const section={dataset:{url:reel},querySelector:s=>s==='.insta-embed-box'?box:note};
   const btn={dataset:{url:reel},closest:()=>section};const click={target:{closest:s=>s==='.insta-play-btn'?btn:null}};
   const ctx=vm.createContext({window:win,URL,setTimeout(){},document:{addEventListener(){},createElement(){assert.fail('기존 SDK를 중복 로드함');}}});
-  for(const file of ['instagramPost.js','app.js'])new vm.Script(await fs.readFile(path.join(__dirname,'../js',file),'utf8')).runInContext(ctx);
+  for(const file of ['careStatus.js','instagramPost.js','app.js'])new vm.Script(await fs.readFile(path.join(__dirname,'../js',file),'utf8')).runInContext(ctx);
   win.instgrm={Embeds:{process(){processed++;assert(box.innerHTML.includes('data-instgrm-version="14"'));assert(box.innerHTML.includes('data-instgrm-permalink="'+reel+'"'));}}};
   ctx.track=(...args)=>events.push(args);
   const key='인천-강화-'+share(3);ctx.animal={noticeNo:key,instagramUrl:reel};

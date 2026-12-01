@@ -12,13 +12,10 @@ let recordRequest = 0;    // 이전 개체의 늦은 응답이 현재 선택을 
 const statusBusy = new Set(); // 목록과 상세가 같은 개체를 중복 저장하지 않도록 공유
 let editingLogId = null;  // 수정 중인 로그 id
 
-// 표시 순서이기도 하다. none은 서버의 null, 기존 adopting은 상담중 그대로 호환.
-const STATUS_LABEL = {
-  none: '🏠 보호중', foster: '🏡 임시보호중', adopting: '🤝 입양상담중', confirmed: '✅ 입양확정'
-};
+// 케어 기록의 종류는 현재 상태와 별개다. 예전 이력의 종류·제목은 바꾸지 않는다.
 const LOG_TYPES = {
   intake: '📍 입소', medical: '💉 치료', surgery: '🏥 수술', vaccine: '🛡️ 접종·예방',
-  care: '🐾 케어·일상', foster: '🏡 임시보호', adopting: '🤝 입양 진행', confirmed: '✅ 입양확정', note: '📝 소식'
+  care: '🐾 케어·일상', foster: '🏡 임시보호', adopting: '🤝 입양 진행', confirmed: `✅ ${CUSTOM_STATUS.confirmed.label}`, note: '📝 소식'
 };
 
 // ---------- 공통 ----------
@@ -72,6 +69,8 @@ function formatDate8(d) {
 function showLogin() {
   ++adminListRequest;++recordRequest;animals=[];selected=null;record=null;editingLogId=null;instagramDraft=null;
   adminListReady=false;adminListError='';adminListDay='';statusBusy.clear();
+  ++statsRequest; statsLoaded=false; statsData=null; statsStatusDirty=false;
+  document.getElementById('statsBody').textContent='';
   window.adminOps?.reset();
   document.getElementById('adminList').textContent='개체 목록을 불러오는 중…';
   document.getElementById('adminPanel').textContent='목록에서 개체를 선택하세요.';
@@ -82,6 +81,7 @@ function showLogin() {
 function showAdmin() {
   document.getElementById('loginView').style.display = 'none';
   document.getElementById('adminView').style.display = 'block';
+  if(document.getElementById('tabStats').style.display==='block')loadStats();
   loadAnimals();
   loadSyncStatus();
 }
@@ -168,7 +168,7 @@ function renderAnimalList() {
     </div><div class="qr-batch-bar">
       <button type="button" id="qrBatch" class="btn-ghost" onclick="adminQr.batch()">공고 중 QR 미적용 일괄 받기 (ZIP)</button>
       <small>이 도구의 생성 기록 기준 · 한 번에 최대 20마리</small><small id="qrBatchStatus" role="status"></small>
-    </div><p class="quick-hint">상태 칩을 누르면 바로 저장됩니다. 입양진행중은 상세의 입양상담중입니다.</p>`;
+    </div><p class="quick-hint">상태 칩으로 바로 변경할 수 있습니다. ${CUSTOM_STATUS.confirmed.label}은 확인 후 저장됩니다.</p>`;
 
   if (!animals.length) {
     listEl.innerHTML = headerHtml + '<div class="admin-list-empty">API에서 보호중인 개체를 찾지 못했습니다.<br>우측 상단 새로고침 버튼을 눌러보세요.</div>';
@@ -176,7 +176,7 @@ function renderAnimalList() {
   }
 
   listEl.innerHTML = headerHtml + animals.map((a) => {
-    const st = Object.prototype.hasOwnProperty.call(STATUS_LABEL, a.customStatus) ? a.customStatus : 'none';
+    const st = careStatusKey(a.customStatus);
     const key=escapeHtml(getKey(a)),img=thumbUrl(a) || a.qrPhotos?.[0]?.thumb;
     return `<div class="admin-animal-item ${selected && getKey(selected)===getKey(a)?'selected':''}" data-key="${key}">
       <button type="button" class="admin-row-open" aria-label="${escapeHtml(a.noticeNo || getKey(a))} 상세 열기">
@@ -185,7 +185,7 @@ function renderAnimalList() {
           <span class="sub">${escapeHtml(a.kindFullNm || a.kindNm || '')} · ${escapeHtml(a.happenPlace || '')}</span>
           <span class="sub">기록 ${Number(a.logCount) || 0}건</span></span>
         ${a.qrMade?`<span class="qr-tick" title="QR 사진 생성됨${a.qrSlot?' · KAWIS '+Number(a.qrSlot)+'번':' · 업로드 자리 미입력'}">QR ✓</span>`:''}
-        <span class="status-dot ${st}">${STATUS_LABEL[st]}</span>
+        <span class="status-dot ${st}">${CUSTOM_STATUS[st].label}</span>
       </button>${window.adminOps?.chips(a) || ''}</div>`;
   }).join('');
   window.adminQr?.refresh();
@@ -224,7 +224,7 @@ function renderPanel(opt = {}) {
   }
   const a = selected;
   // 최신 기록의 null(보호중)은 유효한 값. 예전 목록의 임보/상담 상태로 덮지 않는다.
-  const statusKey = (record ? record.status : a.customStatus) || 'none';
+  const statusKey = careStatusKey(record ? record.status : a.customStatus);
   const logs = opt.loading ? null : (record?.logs || []);
 
   panel.innerHTML = `
@@ -232,13 +232,13 @@ function renderPanel(opt = {}) {
 
     <h3 id="statusHeading">① 현재 상태 지정</h3>
     <div class="radio-row" id="statusRadios" role="radiogroup" aria-labelledby="statusHeading" aria-describedby="statusHint">
-      ${Object.entries(STATUS_LABEL).map(([key, label]) => `
+      ${Object.entries(CUSTOM_STATUS).map(([key, {label}]) => `
         <label class="radio-pill ${key}">
           <input type="radio" name="customStatus" value="${key}" ${statusKey === key ? 'checked' : ''} ${opt.loading ? 'disabled' : ''}>
           <span>${label}</span>
         </label>`).join('')}
     </div>
-    <p class="admin-hint" id="statusHint">상태가 바뀔 때만 케어 기록에 한 줄 남습니다. 입양확정을 선택해도 공공데이터의 공고 상태는 바뀌지 않습니다.</p>
+    <p class="admin-hint" id="statusHint">상태가 바뀔 때만 케어 기록에 한 줄 남습니다. ${CUSTOM_STATUS.confirmed.label}을 선택해도 공공데이터의 공고 상태는 바뀌지 않습니다.</p>
     <div style="margin-top:10px;">
       <button type="button" class="btn-primary" id="saveDetailStatus" onclick="saveStatus(this)" ${opt.loading || statusBusy.has(getKey(a)) ? 'disabled' : ''}><i class="fas fa-save"></i> 상태 저장</button>
     </div>
@@ -365,10 +365,15 @@ function saveStatus(button) {
 }
 // 상세를 열지 않고도 동일한 상태 API가 변경과 자동 로그 한 줄을 함께 저장한다.
 async function saveAnimalStatus(a,val,inline) {
-  const key=getKey(a), status=val==='none'?null:val, before=a.customStatus ?? null, session=token;
-  if(!session || statusBusy.has(key) || !Object.hasOwn(STATUS_LABEL,val))return;
-  if(inline && (before===status || val==='confirmed'))return;
-  if(inline && before==='confirmed' && !confirm('입양확정 표시를 '+STATUS_LABEL[val]+' 상태로 바꿀까요? 과거 케어 기록은 유지됩니다.'))return;
+  const key=getKey(a), before=a.customStatus ?? null, session=token;
+  if(!session || statusBusy.has(key) || typeof val!=='string' || !Object.hasOwn(CUSTOM_STATUS,val))return;
+  const {value:status,label}=CUSTOM_STATUS[val];
+  if(inline){
+    if(before===status)return; // 이미 선택된 칩: 확인창·요청·로그 모두 없음
+    if(val==='confirmed'){
+      if(!confirm(`${label}으로 바꿀까요?`))return;
+    }else if(before==='confirmed' && !confirm(`${CUSTOM_STATUS.confirmed.label} 표시를 ${label} 상태로 바꿀까요? 과거 케어 기록은 유지됩니다.`))return;
+  }
   statusBusy.add(key);window.adminOps?.syncLocks(key);
   try {
     const {record:next}=await api(`/api/admin/animals/${encodeURIComponent(key)}/status`,{
@@ -381,11 +386,13 @@ async function saveAnimalStatus(a,val,inline) {
       // 같은 개체라도 작성 중인 케어 메모/인스타 입력을 지우지 않고 상태와 이력만 교체한다.
       ++recordRequest;Object.assign(selected,fields);replacePanelStatus(next);
     }
-    logsCacheBust();toast('상태 저장: '+STATUS_LABEL[val]);await loadAnimals();
+    if(before!==fields.customStatus)invalidateStatusStats();
+    logsCacheBust();toast('상태 저장: '+label);await loadAnimals();
   } catch (err) {
     if(token!==session)return;
     toast('저장하지 못했습니다: '+err.message);
     if(err.status===409 || err.status===404){
+      invalidateStatusStats();
       await loadAnimals();
       if(err.status===409 && token===session && selected && getKey(selected)===key){
         // 목록과 이미 열려 있던 상세의 단계가 어긋난 채 남지 않는다. 작성 중인 로그는 보존한다.
@@ -459,7 +466,7 @@ function replacePanelStatus(next) {
   const ready=!!record;record={status:next.status ?? null,logs:next.logs || []};
   selected.customStatus=record.status;
   if(!ready){renderPanel();return;}
-  document.querySelectorAll('#statusRadios input').forEach(el=>el.checked=el.value===(record.status || 'none'));
+  document.querySelectorAll('#statusRadios input').forEach(el=>el.checked=el.value===careStatusKey(record.status));
   document.getElementById('logHeading').textContent=`② 케어 기록 (${record.logs.length}건)`;
   document.getElementById('adminLogList').innerHTML=renderLogList(record.logs);
 }
@@ -479,7 +486,12 @@ async function refreshRecord(keepForm=false) {
 // ==============================================================
 let statsDays = 7;
 let statsData = null;
-let statsLoaded = false;
+let statsLoaded = false, statsStatusDirty=false, statsRequest=0;
+// 상태를 바꾸기 전에 열었던 통계의 개체 상태가 다음 탭 방문에서 되살아나지 않게 한다.
+function invalidateStatusStats() {
+  ++statsRequest; statsLoaded=false; statsStatusDirty=true;
+  if(document.getElementById('tabStats')?.style.display==='block')loadStats();
+}
 
 function switchTab(name) {
   const tabs={care:['Care','🐕 개체 상태 · 케어 기록 관리'],ops:['Ops','관리자 운영 목록'],stats:['Stats','📈 이용 통계']};
@@ -504,15 +516,18 @@ function setStatsDays(days) {
 }
 
 async function loadStats(force = false) {
+  const request=++statsRequest;
   const body = document.getElementById('statsBody');
   body.innerHTML = '<div class="admin-list-empty"><i class="fas fa-circle-notch fa-spin"></i> 통계를 불러오는 중...</div>';
   try {
     const qs = new URLSearchParams({ days: String(statsDays) });
-    if (force) qs.set('refresh', '1');
-    statsData = await api(`/api/admin/stats?${qs}`);
-    statsLoaded = true;
+    if (force || statsStatusDirty) qs.set('refresh', '1');
+    const data = await api(`/api/admin/stats?${qs}`);
+    if(request!==statsRequest)return;
+    statsData=data; statsLoaded=true; statsStatusDirty=false;
     renderStats(statsData);
   } catch (e) {
+    if(request!==statsRequest)return;
     body.innerHTML = `<div class="admin-list-empty">통계를 불러오지 못했습니다.<br><b>${escapeHtml(e.message)}</b></div>`;
   }
 }
@@ -672,6 +687,11 @@ function renderSource(src) {
     </div>`;
 }
 
+// 현재 목록에도 없는 과거 통계 행을 임의로 보호중이라고 표시하지 않는다.
+function topAnimalStatus(r) {
+  if(r.customStatus==null) return r.noticeNo || r.kind ? CUSTOM_STATUS.none.label : '';
+  return Object.hasOwn(CUSTOM_STATUS,r.customStatus) ? CUSTOM_STATUS[r.customStatus].label : '';
+}
 function renderTopAnimals(rows) {
   if (!rows.length) return '<p class="admin-hint">아직 열람 기록이 없습니다.</p>';
   return `<table class="stats-table">
@@ -683,7 +703,7 @@ function renderTopAnimals(rows) {
             ${r.thumb ? `<img src="${statThumb(r.thumb)}" alt="" onerror="this.style.visibility='hidden'">` : '<span class="no-thumb">🐾</span>'}
             <span class="a-meta">
               <b>${escapeHtml(r.noticeNo || r.id)}</b>
-              <em>${escapeHtml(r.kind || '')}${r.customStatus ? ' · ' + STATUS_LABEL[r.customStatus] : ''}</em>
+              <em>${[r.kind,topAnimalStatus(r)].filter(Boolean).map(escapeHtml).join(' · ')}</em>
             </span>
           </td>
           <td><b>${fmtNum(r.detail_open)}</b></td>
@@ -710,13 +730,18 @@ function renderColdAnimals(rows) {
   </div>`;
 }
 
+// 통계는 원래 코드로 집계하고 관리자에게 보이는 상태 이름만 공통 정의에서 읽는다.
+function statsFilterLabel(raw) {
+  const key=typeof raw==='string' && raw.startsWith('status=') ? raw.slice(7) : '';
+  return Object.hasOwn(CUSTOM_STATUS,key) ? `상태: ${CUSTOM_STATUS[key].label}` : raw;
+}
 function renderFilters(rows) {
   if (!rows.length) return '<p class="admin-hint">필터 사용 기록이 없습니다.</p>';
   const max = Math.max(...rows.map((r) => r.count));
   return `<div class="funnel">
     ${rows.map((r) => `
       <div class="funnel-row">
-        <span class="fl">${escapeHtml(r.label)}</span>
+        <span class="fl">${escapeHtml(statsFilterLabel(r.label))}</span>
         <span class="fbar"><i style="width:${(r.count / max) * 100}%"></i></span>
         <span class="fv">${fmtNum(r.count)}</span>
       </div>`).join('')}

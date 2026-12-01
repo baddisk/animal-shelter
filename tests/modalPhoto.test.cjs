@@ -3,14 +3,14 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
-const script = new vm.Script(fs.readFileSync(path.join(__dirname, '../js/app.js'), 'utf8'));
+const scripts = ['careStatus.js','app.js'].map(name=>new vm.Script(fs.readFileSync(path.join(__dirname,'../js',name),'utf8'),{filename:name}));
 const root = 'https://shelter.example/', raw = 'https://www.animal.go.kr/files/shelter/test-a.jpg';
 const animal = {desertionNo:'1', popfile1:raw};
 const proxy = w => `${root}api/image-proxy?url=${encodeURIComponent(raw)}&w=${w}`;
 function scene() {
   const window = {location:{href:root}, devicePixelRatio:2, visualViewport:{scale:1}};
   const ctx = vm.createContext({window, URL, document:{addEventListener(){}}});
-  script.runInContext(ctx);
+  for(const script of scripts)script.runInContext(ctx);
   const image = {src:proxy(400), currentSrc:proxy(800), complete:true, naturalWidth:400, naturalHeight:300, dataset:{}};
   const card = {dataset:{animalKey:'1'}, querySelector:()=>image};
   const first = ctx.extractAllImages(animal)[0];

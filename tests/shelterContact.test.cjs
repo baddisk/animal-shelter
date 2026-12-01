@@ -63,7 +63,7 @@ test('실제 목록 API와 재시작: 보호소 3형식·타 기관·변경 번�
 
 test('실제 공개 JS: 카드 캐시는 기관 ID만 보존, 번호 없는 옛 카드에는 해당 공식 공고 링크만 제공',async()=>{
   const ctx=vm.createContext({window:{},document:{addEventListener(){}}});
-  for(const f of ['shelterContact.js','app.js'])vm.runInContext(await fs.readFile(path.join(__dirname,'../js',f),'utf8'),ctx,{filename:f});
+  for(const f of ['careStatus.js','shelterContact.js','app.js'])vm.runInContext(await fs.readFile(path.join(__dirname,'../js',f),'utf8'),ctx,{filename:f});
   const live={desertionNo:id(1),...center,...direct,officetel:other,chargeTel:other};
   const cached=ctx.cachedCard(live);assert.equal(cached.shelterContactId,ref);
   for(const value of ['careTel','officetel','chargeTel',phone,other])assert(!JSON.stringify(cached).includes(value));

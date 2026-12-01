@@ -120,7 +120,7 @@ test('브라우저 코드: 관리자 목록은 날짜순, 두 옛 형식의 편�
   const fields = {}, document = {addEventListener(){},getElementById:k=>k==='adminVersion'?null:fields[k] ||= {style:{}},body:{}};
   async function client(name) {
     const ctx = vm.createContext({window:{scrollTo(){}},document,setInterval(){},sessionStorage:{getItem:()=>''}});
-    for (const file of ['careLogDate.js',name]) vm.runInContext(await fs.readFile(path.join(__dirname,'../js',file),'utf8'),ctx,{filename:file});
+    for (const file of ['careStatus.js','careLogDate.js',name]) vm.runInContext(await fs.readFile(path.join(__dirname,'../js',file),'utf8'),ctx,{filename:file});
     return ctx;
   }
   const a = await client('admin.js'); a.logs = legacy;

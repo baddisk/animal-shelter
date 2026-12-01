@@ -115,9 +115,7 @@
     <div class="container">
       <div class="status-filter" id="statusFilter">
         <button type="button" class="status-chip active" data-status="all">전체 <em id="cntAll">0</em></button>
-        <button type="button" class="status-chip chip-foster" data-status="foster">🏡 임시보호중 <em id="cntFoster">0</em></button>
-        <button type="button" class="status-chip chip-adopting" data-status="adopting">🤝 입양상담중 <em id="cntAdopting">0</em></button>
-        <button type="button" class="status-chip chip-confirmed" data-status="confirmed">✅ 입양확정 <em id="cntConfirmed">0</em></button>
+        <template id="careFilterSlot"></template>
         <button type="button" class="status-chip chip-news" data-status="news">📝 새소식 있는 개체 <em id="cntNews">0</em></button>
       </div>
     </div>
@@ -164,6 +162,7 @@
   <!--BOOT-->
   <!-- /a/:id 에서도 /js/app.js를 요청하도록 루트 절대경로 사용 -->
   <script src="/js/shelterContact.js?v=__V__"></script>
+  <script src="/js/careStatus.js?v=__V__"></script>
   <script src="/js/careLogDate.js?v=__V__"></script>
   <script src="/js/instagramPost.js?v=__V__"></script>
   <script src="/js/app.js?v=__V__"></script>

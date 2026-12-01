@@ -1,7 +1,6 @@
 'use strict';
 // T10 운영 목록. 인증한 전체 목록 응답 하나를 사용한다. 메모/초안은 브라우저 저장소에 남기지 않는다.
 window.adminOps=(()=>{
-  const states={none:'지정 안 함',foster:'임시보호중',adopting:'입양진행중'};
   const phases={open:'공고 중',ended:'공고 종료',upcoming:'공고 예정',unknown:'공고 기간 미상'};
   const perPage=25, pages={photo:1,qr:1};let mode='photo';
   const drafts=new Map(), notesBusy=new Set(), messages=new Map();
@@ -16,8 +15,8 @@ window.adminOps=(()=>{
     };
   }
   function chips(a){
-    const key=getKey(a), active=a.customStatus ?? 'none';
-    return `<div class="quick-states" role="group" aria-label="${escapeHtml(a.noticeNo || key)} 상태 바로 변경">${Object.entries(states).map(([v,label])=>
+    const key=getKey(a), active=careStatusKey(a.customStatus);
+    return `<div class="quick-states" role="group" aria-label="${escapeHtml(a.noticeNo || key)} 상태 바로 변경">${Object.entries(CUSTOM_STATUS).map(([v,{label}])=>
       `<button type="button" class="quick-chip ${v}" data-quick="${v}" aria-pressed="${active===v}" ${statusBusy.has(key)?'disabled':''}>${label}</button>`).join('')}</div>`;
   }
   function syncLocks(key){
@@ -31,12 +30,12 @@ window.adminOps=(()=>{
       <div><button type="submit" class="btn-ghost" ${busy?'disabled':''}>메모 저장</button><span data-note-msg role="status" ${msg?.error?'class="ops-error"':''}>${escapeHtml(busy?'저장 중…':msg?.text || '')}</span></div></form>`;
   }
   function rowHtml(a){
-    const key=getKey(a), img=thumbUrl(a) || a.qrPhotos?.[0]?.thumb, st=Object.hasOwn(STATUS_LABEL,a.customStatus)?a.customStatus:'none';
+    const key=getKey(a), img=thumbUrl(a) || a.qrPhotos?.[0]?.thumb, st=careStatusKey(a.customStatus);
     return `<article class="ops-row" data-key="${escapeHtml(key)}">
       <div class="ops-id"><span class="ops-thumb">사진 없음${img?`<img src="${escapeHtml(img)}" alt="" loading="lazy" decoding="async" onerror="this.hidden=true">`:''}</span>
         <div><h4>${escapeHtml(a.noticeNo || key)}</h4><p>${mode==='photo'?`${a.daysInCare==null?'접수일 미상':'보호 '+Number(a.daysInCare)+'일'} · 사진 ${Number(a.photoCount)}장`:`공고 종료일 ${escapeHtml(formatDate8(a.noticeEnd) || '미상')}`}</p>
         <small>${phases[a.noticePhase] || phases.unknown}</small></div></div>
-      <div class="ops-state"><span class="status-dot ${st}">${STATUS_LABEL[st]}</span>${chips(a)}</div>
+      <div class="ops-state"><span class="status-dot ${st}">${CUSTOM_STATUS[st].label}</span>${chips(a)}</div>
       ${mode==='photo'?noteForm(a):'<div class="ops-qr"><button type="button" class="btn-ghost" data-ops="qr">QR 사진 만들기</button></div>'}</article>`;
   }
   function render(){

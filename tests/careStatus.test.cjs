@@ -99,7 +99,7 @@ test('모의 MongoDB: 레거시 상담 조회는 쓰지 않고 확정과 보호�
 
 async function client(name, globals) {
   const ctx = vm.createContext(globals);
-  new vm.Script(await fs.readFile(path.join(__dirname, '../js', name), 'utf8'), {filename:name}).runInContext(ctx);
+  for(const file of ['careStatus.js'].concat(name)) new vm.Script(await fs.readFile(path.join(__dirname,'../js',file),'utf8'),{filename:file}).runInContext(ctx);
   return ctx;
 }
 test('관리자 라디오 4개 순서·기본 상태, 기록의 명시적 null 및 개체 빠른 전환', async () => {
@@ -110,7 +110,7 @@ test('관리자 라디오 4개 순서·기본 상태, 기록의 명시적 null �
   for (const key of keys) {
     c.state = key==='none'?null:key;
     vm.runInContext("selected={customStatus:'confirmed'};record={status:state,logs:[]};renderPanel();", c);
-    const radios = options(); assert.deepEqual(radios.map(r=>r[1]), keys); assert.deepEqual(radios.map(r=>r[3].split(' ').pop()), labels);
+    const radios = options(); assert.deepEqual(radios.map(r=>r[1]), keys); assert.deepEqual(radios.map(r=>r[3]), labels);
     assert.deepEqual(radios.filter(r=>r[2].includes('checked')).map(r=>r[1]), [key]);
   }
   const release = new Map(); c.api = url => new Promise(r=>release.set(url,r));
@@ -129,8 +129,8 @@ test('공개 카드·상세, 축종과 결합한 상태 필터, 상담/확정 �
   vm.runInContext('allAnimals=rows;updateStatusChips();', c);
   assert.deepEqual(['cntAll','cntFoster','cntAdopting','cntConfirmed','cntNews'].map(k=>counts[k].textContent), [5,1,2,1,1]);
   for (let i=0;i<4;i++) {
-    assert(c.badgeFor(c.rows[i]).text.endsWith(labels[i]));
-    assert(c.modalDetailHtml(c.rows[i],'개','🏠 보호중','공고 기간').includes(labels[i]));
+    assert.equal(c.badgeFor(c.rows[i]).text,labels[i]);
+    assert(c.modalDetailHtml(c.rows[i],'개',c.systemStateText(c.rows[i]),'공고 기간').includes('>'+labels[i]+'</span>'));
   }
   assert(c.badgeFor({processState:'공고중',customStatus:null}).text.includes('공고중'));
   assert(c.modalDetailHtml({...c.rows[3],processState:'공고중'},'개','📢 공고중','공고 기간').includes('(시스템: 📢 공고중)'));
@@ -140,7 +140,11 @@ test('공개 카드·상세, 축종과 결합한 상태 필터, 상담/확정 �
     assert.deepEqual(Array.from(ids), expected);
   }
   const html = await fs.readFile(path.join(__dirname,'../index.html'),'utf8');
-  assert.match(html,/data-status="adopting">🤝 입양상담중 <em id="cntAdopting"/); assert.match(html,/data-status="confirmed">✅ 입양확정 <em id="cntConfirmed"/);
+  assert.match(html,/id="careFilterSlot"/);
+  const filters=c.publicCareFiltersHtml();
+  assert.deepEqual([...filters.matchAll(/data-status="([^"]+)">([^<]+) <em id="([^"]+)"/g)].map(m=>m.slice(1)),[
+    ['foster','임시보호중','cntFoster'],['adopting','입양상담중','cntAdopting'],['confirmed','입양확정','cntConfirmed']
+  ]);
 });
 
 test('공개 필터 집계는 상담·확정 코드만 구분하고 자유 입력은 수집하지 않음', () => {
@@ -148,4 +152,82 @@ test('공개 필터 집계는 상담·확정 코드만 구분하고 자유 입�
     const r = counter({event:'filter_used',id:'not-saved',meta:{status,other:'not-saved'}},Date.now());
     assert.equal(r.id,null);assert.deepEqual(r.meta,status==='invalid'?{}:{status});
   }
+});
+
+// 실제 브라우저 자산을 한 VM에서, 실제 페이지와 같은 순서로 실행한다. DOM/확인창만 대체한다.
+async function adminClient() {
+  const nodes=new Map(), node=id=>{
+    if(id==='adminVersion' || id==='instagramEditor')return null;
+    if(!nodes.has(id))nodes.set(id,{style:{display:'none'},addEventListener(){},textContent:'',innerHTML:'',classList:{add(){},remove(){}}});
+    return nodes.get(id);
+  };
+  return client(['adminOps.js','admin.js'],{window:{},document:{getElementById:node,querySelectorAll:()=>[]},
+    sessionStorage:{getItem:()=>'',setItem(){}},CSS:{escape:String},URLSearchParams,setInterval(){},setTimeout(){}});
+}
+
+test('W0: 목록 칩 네 개와 선택 표시, 관리자 통계 및 공개/관리 로딩 순서에 같은 상태 이름을 사용',async()=>{
+  const c=await adminClient(), values=[null,'foster','adopting','confirmed'];
+  const rows=values.map((value,i)=>({desertionNo:id(i+1),id:id(i+1),noticeNo:`시험-${i}`,kind:'시험종',customStatus:value}));
+  c.rows=rows;vm.runInContext('animals=rows;renderAnimalList();',c);
+  const list=c.document.getElementById('adminList').innerHTML;
+  assert.doesNotMatch(list,/입양진행중|지정 안 함/);
+  for(const [i,a] of rows.entries()){
+    const chips=c.window.adminOps.chips(a);assert(list.includes(chips));
+    const buttons=[...chips.matchAll(/data-quick="([^"]+)" aria-pressed="(true|false)"[^>]*>([^<]+)<\/button>/g)];
+    assert.deepEqual(buttons.map(m=>m[1]),keys);assert.deepEqual(buttons.map(m=>m[3]),labels);
+    assert.deepEqual(buttons.filter(m=>m[2]==='true').map(m=>m[1]),[keys[i]]);
+    assert(c.renderTopAnimals([a]).includes(`시험종 · ${labels[i]}</em>`));
+    assert(c.renderFilters([{label:'status='+keys[i],count:5}]).includes('상태: '+labels[i]+'</span>'));
+  }
+  assert.equal(c.topAnimalStatus({id:'과거 기록',noticeNo:null,kind:null,customStatus:null}),'');
+  const root=path.join(__dirname,'..');
+  for(const [file,consumer] of [['index.html','app.js'],['admin.html','adminOps.js'],['admin.html','admin.js']]){
+    const html=await fs.readFile(path.join(root,file),'utf8');
+    const shared=html.indexOf('/js/careStatus.js?v=__V__');assert(shared>=0 && shared<html.indexOf('/js/'+consumer+'?v=__V__'));
+  }
+  assert((await fs.readFile(path.join(root,'sw.js'),'utf8')).includes('/js/careStatus.js?v=${VERSION}'));
+});
+
+test('W0: 확인 취소·이미 선택·저장 중 재클릭은 무기록, 수락은 상세를 열지 않고 기존 API와 이력 한 번만 저장',async t=>{
+  const dir=await makeSite(),key=id(2);let s;
+  t.after(async()=>{if(s)await s.close();await fs.rm(dir,{recursive:true,force:true});});
+  s=await boot(dir,{count:3,mockCareDB:true,careDocs:[{_id:key,status:null,logs:[oldLog],photoNote:'격리 시험 메모'}]});await s.rpc('db');
+  const c=await adminClient();c.tokenFromLogin=(await readJSON(s.req('/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:s.password})}))).token;
+  const prompts=[],puts=[],reads=[];let answer=true,gate;
+  c.confirm=message=>{prompts.push(message);return answer;};
+  c.fetch=async(url,options={})=>{
+    if(options.method==='PUT'){assert.equal(url,`/api/admin/animals/${key}/status`);puts.push(JSON.parse(options.body));if(gate)await gate;}
+    else reads.push(url);
+    return s.req(url,options);
+  };
+  c.wanted=key;await vm.runInContext('token=tokenFromLogin;loadAnimals();',c);
+  const save=v=>{c.stage=v;return vm.runInContext('saveAnimalStatus(animals.find(a=>getKey(a)===wanted),stage,true)',c);};
+  const history=()=>readJSON(s.req(`/api/animals/${key}/logs`)),writes=async()=>(await s.rpc('get')).careWrites.length;
+  const prompt='입양확정으로 바꿀까요?';
+  await save('none');await save('wrong');answer=false;await save('confirmed');
+  assert.deepEqual(prompts,[prompt]);assert.equal(puts.length,0);assert.equal(await writes(),0);
+  assert.deepEqual(await history(),{status:null,logs:[oldLog]});
+  let resume;gate=new Promise(r=>{resume=r;});answer=true;
+  const first=save('confirmed');try{await save('confirmed');await save('adopting');
+    assert.deepEqual(prompts,[prompt,prompt]);assert.deepEqual(puts,[{status:'confirmed',expectedStatus:null}]);
+  }finally{resume();gate=null;}await first;
+  const after=await history();assert.equal(after.status,'confirmed');assert.equal(after.logs.length,2);assert.equal(after.logs[0].title,'입양확정');assert.deepEqual(after.logs[1],oldLog);
+  await save('confirmed');assert.equal(prompts.length,2);assert.equal(puts.length,1);assert.equal(await writes(),1);
+  // 기존 확정 해제 보호는 별도 전환에서만 작동한다. 일반 칩은 추가 확인 없이 즉시 저장한다.
+  answer=false;await save('foster');assert.equal(puts.length,1);assert.deepEqual(await history(),after);
+  answer=true;await save('foster');const n=prompts.length;await save('adopting');await save('none');await save('none');
+  assert.deepEqual(puts.slice(1),[{status:'foster',expectedStatus:'confirmed'},{status:'adopting',expectedStatus:'foster'},{status:null,expectedStatus:'adopting'}]);
+  assert.equal(await writes(),4);assert.equal(prompts.length,n);
+  const r=await history();assert.equal(r.status,null);assert.equal(r.logs.length,5);assert.equal(r.logs[0].title,'보호중으로 변경');assert.deepEqual(r.logs.at(-1),oldLog);
+  assert.equal(vm.runInContext('selected',c),null);assert(reads.every(url=>url==='/api/admin/animals'));
+});
+
+test('W0: 저장 전 통계 응답은 폐기하고 다음 조회는 새 상태를 읽는다. 단순 조회는 기존 집계 캐시 유지',async()=>{
+  const c=await adminClient(),requests=[],seen=[];
+  c.api=url=>new Promise(resolve=>requests.push({url,resolve}));c.renderStats=d=>seen.push(d);
+  const stale=c.loadStats();assert(!requests[0].url.includes('refresh=1'));
+  c.invalidateStatusStats();const fresh=c.loadStats();assert(requests[1].url.includes('refresh=1'));
+  requests[1].resolve('after');await fresh;requests[0].resolve('before');await stale;assert.deepEqual(seen,['after']);
+  const later=c.loadStats();assert(!requests[2].url.includes('refresh=1'));requests[2].resolve('ok');await later;
+  assert.deepEqual(seen,['after','ok']);
 });
