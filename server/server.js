@@ -1364,7 +1364,7 @@ app.get('/api/admin/sync', requireAdmin, (_req, res) => {
   res.set('Cache-Control','no-store').json(animalSync.getStatus());
 });
 app.post('/api/admin/sync', requireAdmin, async (_req, res) => {
-  const ok = await animalSync.runSync();
+  const ok = await animalSync.runSync({force:true});
   res.set('Cache-Control','no-store').status(ok ? 200 : 503).json({ok, ...animalSync.getStatus(),
     ...(!ok ? {error:'전체 목록을 받지 못해 기존 스냅샷을 유지했습니다.'} : {})});
 });

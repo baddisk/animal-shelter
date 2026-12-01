@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const {createAnimalSync, yearRange, apiPhotoCount, needsCrawl, filterAnimals} = require('../services/animalSync');
+const {createAnimalSync, nextDelayMs, yearRange, apiPhotoCount, needsCrawl, filterAnimals} = require('../services/animalSync');
 const t0 = Date.parse('2026-11-18T15:00:03Z');
 const make = (n, fields={}) => ({desertionNo:String(n), noticeNo:`인천-강화-2026-${String(n).padStart(5,'0')}`,
   happenDt:'20261118', noticeSdt:'20261118', noticeEdt:'20261120', updTm:'v1', kindFullNm:'[개] 믹스',
@@ -110,6 +110,85 @@ test('API 1장 + 저장된 추가 사진: 첫 사진 중복을 제외한 화면�
   const first='https://openapi.animal.go.kr/openapi/service/rest/fileDownloadSrvc/files/shelter/a.jpg';
   const duplicate='https://www.animal.go.kr/files/shelter/a.jpg',extra='https://www.animal.go.kr/files/shelter/b.jpg';
   const {s,f,file}=await fixture(t);f.rows=[make(1,{popfile1:first})];
-  await fs.writeFile(file,JSON.stringify({items:f.rows,syncedAt:new Date(t0).toISOString(),extra:{'1':{images:[duplicate,extra],updTm:'v1',crawledAt:new Date(t0).toISOString()}}}));
+  await fs.writeFile(file,JSON.stringify({items:f.rows,syncedAt:new Date(t0).toISOString(),extra:{'1':{images:[duplicate,extra],updTm:'v1',popfile1:first,popfile2:'',crawledAt:new Date(t0).toISOString()}}}));
   s.loadFromDisk();await s.runSync();assert.deepEqual(f.warm,[[first,400],[extra,160]]);assert.deepEqual(f.collect,[]);
+});
+
+const source = name => 'https://www.animal.go.kr/files/shelter/'+name+'.jpg';
+function gate() { let release;const wait=new Promise(r=>{release=r;});return {wait,release}; }
+test('수집 당시의 사진 1·2번은 독립 비교: 같은 updTm의 교체·삭제·추가·자리 교환과 재시작',async t=>{
+  const {s,f,file,deps}=await fixture(t);
+  const download=n=>'https://www.animal.go.kr/query.do?pid=desertion_shelter&cmd=fileDownload&f_id=123456&f_seq='+n;
+  const a=make(1,{popfile2:download(1)});f.rows=[a,make(2)];await s.runSync();
+  const check=async()=>{const r=JSON.parse(await fs.readFile(file)).extra['1'];assert.equal(r.popfile1,a.popfile1 || '');assert.equal(r.popfile2,a.popfile2 || '');assert.equal(r.updTm,'v1');};
+  await check();f.collect.length=0;
+  for(const change of [()=>a.popfile1=source('교체'),()=>a.popfile2=download(2),()=>delete a.popfile2,()=>a.popfile2=source('added'),()=>[a.popfile2,a.popfile1]=[a.popfile1,a.popfile2]]) {
+    change();await s.runSync();assert.deepEqual(f.collect,['1']);await check();f.collect.length=0;
+    await s.runSync();assert.deepEqual(f.collect,[]);
+  }
+  const restored=createAnimalSync(deps);restored.loadFromDisk();await restored.runSync();assert.deepEqual(f.collect,[]);
+  f.rows[1].popfile2=source('second');await restored.runSync();assert.deepEqual(f.collect,['2']);
+});
+test('교체된 주소 수집 실패: 직전 성공 이미지 보존, 실패했던 같은 입력만 제한, 다음 개체 계속·개인 쿼리 미저장',async t=>{
+  let fail=false,empty=false;const seen=[];
+  const {s,f,file,deps}=await fixture(t,{crawlDetailImages:async no=>{
+    seen.push(no);if(no==='1'&&fail)throw Error('provider unavailable');return empty?[]:[source('good'+no)];
+  }});const a=make(1),b=make(2);f.rows=[a,b];await s.runSync();seen.length=0;
+  a.popfile2=source('signed')+'?token=PRIVATE_A';b.popfile2=source('safe');fail=true;await s.runSync();assert.deepEqual(seen,['1','2']);
+  let text=await fs.readFile(file,'utf8'),rec=JSON.parse(text).extra['1'];assert(!text.includes('PRIVATE_'));assert.equal(rec.popfile2,'');assert.match(rec.attemptedPopfile2,/^sha256:[a-f0-9]{64}$/);
+  assert.deepEqual(s.getImages('1'),[source('good1')]);const restored=createAnimalSync(deps);restored.loadFromDisk();seen.length=0;
+  await restored.runSync();assert.deepEqual(seen,[]);assert.deepEqual(restored.getImages('1'),[source('good1')]);
+  a.popfile2=source('signed')+'?token=PRIVATE_B';await restored.runSync();assert.deepEqual(seen,['1']);seen.length=0;
+  fail=false;empty=true;await restored.runSync({force:true});assert.deepEqual(seen,['1','2']);assert.deepEqual(restored.getImages('1'),[]);
+  text=await fs.readFile(file,'utf8');rec=JSON.parse(text).extra['1'];assert(!text.includes('PRIVATE_'));assert(!('attemptedAt' in rec));assert.match(rec.popfile2,/^sha256:/);
+  seen.length=0;await restored.runSync();assert.deepEqual(seen,[]);
+});
+test('사진 비교 필드가 없는 구버전 성공/실패 스냅샷: 사진을 먼저 복원하고 대상만 한 번 수집해 보완',async t=>{
+  const {s,f,file}=await fixture(t),stamp=new Date(t0).toISOString();f.rows=[make(1),make(2),make(3,{noticeEdt:'20261117'})];
+  const old={images:[source('old')],updTm:'v1',crawledAt:stamp};await fs.writeFile(file,JSON.stringify({items:f.rows,syncedAt:stamp,extra:{'1':old,'2':{...old,attemptedAt:stamp,attemptedUpdTm:'v1'},'3':old}}));
+  s.loadFromDisk();assert.deepEqual(s.getImages('1'),old.images);assert.deepEqual(s.getImages('3'),[]);
+  await s.runSync();await s.runSync();assert.deepEqual(f.collect,['1','2']);const saved=JSON.parse(await fs.readFile(file));
+  assert.equal(saved.extra['1'].popfile1,f.rows[0].popfile1);assert.equal(saved.extra['2'].popfile2,'');assert(!saved.extra['3']);
+});
+test('일반 순회 중 강제 승격: 이미 건너뛴 앞 개체도 방문, 진행 중 1건은 중복하지 않으며 실패 뒤에도 1.5초 지킴',{timeout:4000},async t=>{
+  const entered=gate(),resume=gate(),seen=[];let held=false,active=0,peak=0,clock;
+  t.after(resume.release);
+  const {s,f}=await fixture(t,{crawlDetailImages:async no=>{
+    active++;peak=Math.max(peak,active);const rec={no,start:clock.ms};seen.push(rec);
+    try{if(held&&no==='3'){entered.release();await resume.wait;}if(held&&no==='1')throw Error('skip');return [source(no)];}
+    finally{clock.ms+=270;rec.end=clock.ms;active--;}
+  }});clock=f;f.rows=[make(1),make(2),make(3),make(4,{noticeEdt:'20261117'}),make(5,{noticeSdt:'20261120'}),make(6,{popfile2:'2',popfile3:'3'})];
+  await s.runSync();held=true;f.rows[2].popfile2=source('replaced');const running=s.runSync();await entered.wait;
+  const forced=s.runSync({force:true});assert.equal(s.runSync({force:true}),forced);assert.equal(forced,running);assert.deepEqual(seen.map(x=>x.no),['1','2','3','3']);
+  resume.release();assert(await forced);assert.deepEqual(seen.map(x=>x.no),['1','2','3','3','1','2']);assert.deepEqual(s.getImages('1'),[source('1')]);assert.equal(f.api,2);
+  await s.runSync();assert.equal(seen.length,6);held=false;await s.runSync({force:true});assert.deepEqual(seen.slice(6).map(x=>x.no),['1','2','3']);
+  assert.equal(peak,1);for(let i=1;i<seen.length;i++)assert(seen[i].start-seen[i-1].end>=1500);
+});
+test('강제 순회 중 QR 누락 재조회: 새 목록은 먼저 반환, 변한 입력·새 대상은 수집하고 같은 입력은 한 번만',{timeout:4000},async t=>{
+  const second=gate(),resume=gate(),third=gate(),finish=gate(),seen=[];t.after(resume.release);t.after(finish.release);
+  const {s,f}=await fixture(t,{crawlDetailImages:async no=>{seen.push(no);if(no==='2'){second.release();await resume.wait;}if(no==='3'){third.release();await finish.wait;}return [];}});
+  f.rows=[make(1),make(2),make(3)];const forced=s.runSync({force:true});await second.wait;
+  f.rows=[{...f.rows[0],popfile1:source('new-on-QR')},f.rows[1],f.rows[2],make(4)];
+  const qr=s.refreshForShareMiss();assert.equal(qr,s.refreshForShareMiss());assert.equal(forced,s.runSync({force:true}));resume.release();
+  assert(await qr);assert(s.findByShareId('4'));await third.wait;assert(s.getStatus().running);finish.release();assert(await forced);
+  assert.deepEqual(seen,['1','2','1','3','4']);assert.equal(f.api,2);
+});
+test('KST 09:00 포함·20:00 제외, 날짜 경계를 넘어도 완료 시각으로 10분/30분을 선택',()=>{
+  for (const [time,minutes] of [['08:59:59.999',30],['09:00:00.000',10],['19:59:59.999',10],['20:00:00.000',30],['23:59:59.999',30],['00:00:00.000',30]]) {
+    assert.equal(nextDelayMs(Date.parse('2026-11-19T'+time+'+09:00')),minutes*60_000,time);
+  }
+});
+test('완료 후 단일 timeout: 시작 중복·긴 수집·수동 실행·목록 실패에도 중복 예약 없이 다음 시간대로 이어짐',{timeout:4000},async t=>{
+  const pending=new Set(),jobs=[],first=gate(),go=gate();t.after(go.release);
+  const {s,f}=await fixture(t,{
+    setTimer:(fn,ms)=>{const job={ms,unref(){this.unreferenced=true;},fire(){assert(pending.delete(this));return fn();}};jobs.push(job);pending.add(job);return job;},
+    clearTimer:job=>{assert(pending.delete(job));},crawlDetailImages:async()=>{first.release();await go.wait;return [];}
+  });
+  f.ms=Date.parse('2026-11-19T08:59:58+09:00');s.start();s.start();const full=s.runSync();await first.wait;assert.equal(f.api,1);assert.equal(jobs.length,0);assert(s.getStatus().running);
+  f.ms=Date.parse('2026-11-19T09:00:03+09:00');go.release();assert(await full);assert.equal(jobs.length,1);assert.equal(jobs[0].ms,600_000);assert(jobs[0].unreferenced);assert.equal(pending.size,1);
+  f.ms=Date.parse('2026-11-19T19:59:55+09:00');const scheduled=jobs[0].fire();assert.equal(pending.size,0);assert.equal(scheduled,s.runSync({force:true}));
+  f.ms=Date.parse('2026-11-19T20:00:01+09:00');assert(await scheduled);assert.equal(jobs[1].ms,1_800_000);assert.equal(pending.size,1);
+  const stamp=s.getStatus().syncedAt;f.rows=[];const failed=s.runSync({force:true});assert.equal(pending.size,0);assert.equal(await failed,false);assert.equal(s.getStatus().syncedAt,stamp);
+  assert.equal(jobs.length,3);assert.equal(jobs[2].ms,1_800_000);s.start();assert.equal(pending.size,1);assert.equal(f.api,3);
+  f.ms=Date.parse('2026-11-20T09:00:00+09:00');f.rows=[make(2)];assert(await jobs[2].fire());assert.equal(jobs[3].ms,600_000);assert.equal(pending.size,1);
 });

@@ -1,10 +1,15 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const dataPath = require('../lib/dataPath');
 const shelterContact = require('../js/shelterContact');
 
-const SYNC_MS = 20 * 60_000;
+const seoulHour = new Intl.DateTimeFormat('en-US', {timeZone:'Asia/Seoul', hour:'2-digit', hourCycle:'h23'});
+function nextDelayMs(ms = Date.now()) {
+  const hour = Number(seoulHour.format(ms));
+  return (hour >= 9 && hour < 20 ? 10 : 30) * 60_000;
+}
 const CRAWL_MIN_GAP_MS = 12 * 60 * 60_000;
 const CRAWL_DELAY_MS = 1500;
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -60,6 +65,28 @@ function cachePhoto(value) {
     return value;
   } catch (_) {return '';}
 }
+// 보관 가능한 공개 사진 주소는 그대로 비교한다. 그 외 주소는 쿼리·연락처 등을
+// 디스크에 추가로 남기지 않고 변경 여부만 비교한다. 비교값을 다운로드 주소로 쓰지 않는다.
+function photoRef(value) {
+  if (!value) return '';
+  return cachePhoto(value) || 'sha256:' + createHash('sha256').update(value).digest('hex');
+}
+function crawlInput(a) {
+  return {updTm:String(a.updTm || ''), popfile1:photoRef(a.popfile1), popfile2:photoRef(a.popfile2)};
+}
+function sameInput(previous, input) {
+  return !!previous && (previous.updTm ?? '') === input.updTm &&
+    previous.popfile1 === input.popfile1 && previous.popfile2 === input.popfile2;
+}
+function recentlyTried(prev, input, ms) {
+  if (!prev) return false;
+  const stamp = Date.parse(prev.attemptedAt || prev.crawledAt);
+  // 실패 직후에는 마지막 성공 사진이 아니라 실패한 시도의 입력과 비교한다.
+  const previous = prev.attemptedAt ? {
+    updTm:prev.attemptedUpdTm, popfile1:prev.attemptedPopfile1, popfile2:prev.attemptedPopfile2
+  } : prev;
+  return ms - stamp < CRAWL_MIN_GAP_MS && sameInput(previous, input);
+}
 function persistedItem(item) {
   const contact=shelterContact.registered(item);
   const out=contact ? {shelterContactId:contact.id} : {}; // 공개 기관 ID만, 연락처 자체는 제외
@@ -95,11 +122,12 @@ function filterAnimals(items, q = {}) {
 }
 
 function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResizedImage, shareIdOf, shortCodeOf,
-  snapshotFile = dataPath('animals-snapshot.json'), now = Date.now, wait = sleep }) {
+  snapshotFile = dataPath('animals-snapshot.json'), now = Date.now, wait = sleep,
+  setTimer = setTimeout, clearTimer = clearTimeout }) {
   let snap = { items: [], extra: Object.create(null), syncedAt: null, crawlTargets: 0 };
   let diskItems = []; // 목록 갱신 때 한 번만 개인정보 제외 사본을 만들어 크롤링 중 재사용
   let flight = null, warming = null, timer = null, lastDemand = -Infinity, diskOK = true;
-  let lastCrawlEnd = -Infinity;
+  let started = false, lastCrawlEnd = -Infinity;
   let byNo = new Map(), byShare = new Map(), byCode = new Map();
   function indexItems() {
     byNo = new Map(); byShare = new Map(); byCode = new Map();
@@ -129,6 +157,10 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
         const row={images:rec.images.map(cachePhoto).filter(Boolean)};
         for (const k of ['crawledAt','attemptedAt']) if (typeof rec[k]==='string' && Number.isFinite(Date.parse(rec[k]))) row[k]=new Date(rec[k]).toISOString();
         for (const k of ['updTm','attemptedUpdTm']) if (typeof rec[k]==='string' && rec[k].length<=64) row[k]=rec[k];
+        // 구버전에는 이 필드들이 없다. 알 수 없는 값을 현재 목록에서 추측하지 않고 다음 수집에서 채운다.
+        for (const k of ['popfile1','popfile2','attemptedPopfile1','attemptedPopfile2']) {
+          if (typeof rec[k] === 'string') row[k] = /^sha256:[a-f0-9]{64}$/.test(rec[k]) ? rec[k] : photoRef(rec[k]);
+        }
         extra[no]=row;
       }
       diskItems=items;
@@ -204,24 +236,26 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
   }
   async function crawlTargets(cycle) {
     for (const a of snap.items) {
-      if (cycle.nextList) break; // 진행 중인 상세 1건만 끝내고 QR 목록 재확인을 우선한다.
+      if (cycle.nextList || cycle.rescan) break; // 진행 중인 1건을 끝낸 뒤 QR 목록 또는 강제 순회로 전환
       if (!needsCrawl(a, kstToday(now()))) continue;
-      const no = noOf(a), prev = snap.extra[no], upd = String(a.updTm || '');
-      const stamp = Date.parse(prev?.attemptedAt || prev?.crawledAt);
-      if (prev && String(prev.attemptedUpdTm ?? prev.updTm ?? '') === upd && now() - stamp < CRAWL_MIN_GAP_MS) continue;
+      const no = noOf(a), prev = snap.extra[no], input = crawlInput(a);
+      // 강제 모드는 12시간 제한을 보지 않는다. 같은 강제 작업 안에서 이미 확인한 입력만 제외한다.
+      if (cycle.forcedSeen ? sameInput(cycle.forcedSeen.get(no), input) : recentlyTried(prev, input, now())) continue;
       const remaining = lastCrawlEnd + CRAWL_DELAY_MS - now();
       if (remaining > 0) await wait(remaining);
-      if (cycle.nextList) break;
+      if (cycle.nextList || cycle.rescan) break;
       if (!needsCrawl(a, kstToday(now()))) continue;
       const at = new Date(now()).toISOString();
       try {
         const images = await crawlDetailImages(no);
         if (!Array.isArray(images)) throw new Error('no response');
-        snap.extra[no] = { images:images.map(cachePhoto).filter(Boolean), crawledAt: new Date(now()).toISOString(), updTm: upd };
+        snap.extra[no] = {images:images.map(cachePhoto).filter(Boolean), crawledAt:new Date(now()).toISOString(), ...input};
       } catch (_) {
-        // 이전에 성공한 사진은 보존. 장애 중에도 같은 개체를 매 20분마다 재시도하지 않는다.
-        snap.extra[no] = { images: [], ...prev, attemptedAt: at, attemptedUpdTm: upd };
+        // 장애로 기존 사진을 지우지 않는다. 다음 개체로 넘어가되 새 주소가 오면 즉시 다시 시도한다.
+        snap.extra[no] = {images:[], ...prev, attemptedAt:at, attemptedUpdTm:input.updTm,
+          attemptedPopfile1:input.popfile1, attemptedPopfile2:input.popfile2};
       }
+      cycle.forcedSeen?.set(no, input);
       lastCrawlEnd = now();
       await saveToDisk(); // 재시작해도 이미 마친 개체를 다시 요청하지 않는다.
     }
@@ -239,7 +273,12 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
       let ok = await cycle.list;
       for (;;) {
         cycle.readingList = false;
-        if (ok) await crawlTargets(cycle);
+        if (ok) {
+          do {
+            cycle.rescan = false;
+            await crawlTargets(cycle);
+          } while (cycle.rescan && !cycle.nextList);
+        }
         const next = cycle.nextList;
         if (!next) return ok;
         cycle.nextList = null; cycle.readingList = true;
@@ -250,12 +289,23 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
     finally {
       if (cycle.nextList) cycle.nextList.resolve(false);
       flight = null;
+      // 자동·수동 모두 전체 작업이 끝난 시각의 한국 시간대로 다음 예약 하나만 만든다. 실패해도 계속한다.
+      if (started) {
+        timer = setTimer(() => { timer = null; return runSync(); }, nextDelayMs(now()));
+        timer.unref?.();
+      }
     }
   }
-  function runSync({ listOnly = false } = {}) {
+  function runSync({ listOnly = false, force = false } = {}) {
     if (!flight) {
-      const cycle = { list:publishSafely(), readingList:true, nextList:null, done:null };
+      if (timer !== null) { clearTimer(timer); timer = null; }
+      const cycle = {list:publishSafely(), readingList:true, nextList:null, done:null,
+        forcedSeen:force ? new Map() : null, rescan:false};
       flight = cycle; cycle.done = drive(cycle);
+    } else if (force && !flight.forcedSeen) {
+      // 자동 순회가 앞쪽 개체를 12시간 제한으로 이미 건너뛰었을 수 있다. 병렬 크롤러를 띄우지 않는다.
+      flight.forcedSeen = new Map();
+      flight.rescan = !flight.readingList;
     }
     return listOnly ? flight.list : flight.done;
   }
@@ -274,11 +324,12 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
     lastDemand = now(); return runSync({ listOnly: true });
   }
   function start() {
-    if (timer) return;
-    loadFromDisk(); runSync(); timer = setInterval(runSync, SYNC_MS); timer.unref();
+    if (started) return;
+    started = true;
+    loadFromDisk(); runSync();
   }
   return { start, runSync, refreshForRead, refreshForShareMiss, loadFromDisk, getSnapshot: () => snap, getStatus, getImages,
     findByShareId: id => byShare.get(String(id).trim().toLowerCase()) || null,
     findByShortCode: code => byCode.get(String(code).trim().toLowerCase()) || null };
 }
-module.exports = { createAnimalSync, needsCrawl, apiPhotoCount, yearRange, filterAnimals, CRAWL_DELAY_MS, cachePhoto, persistedItem };
+module.exports = { createAnimalSync, nextDelayMs, needsCrawl, apiPhotoCount, yearRange, filterAnimals, CRAWL_DELAY_MS, cachePhoto, persistedItem };

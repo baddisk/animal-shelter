@@ -5,7 +5,7 @@ if(!process.send || !dir || dir!==process.cwd() || !path.basename(dir).startsWit
 const local=createRequire(path.join(dir,'package.json')),axios=local('axios'),sharp=local('sharp'),{id,share,img}=require('./t2-site.cjs');
 const opt=JSON.parse(process.env.TEST_OPTIONS||'{}');let count=opt.count||1005, fail=0;
 const pd=n=>new Date(Date.now()+9*3600_000+n*86400_000).toISOString().slice(0,10).replaceAll('-','');
-const log={pages:[],detail:[],animalsIn:0,orig:0,ranges:[],other:0,intervals:[]};let openList,openCrawl;
+const log={pages:[],detail:[],animalsIn:0,orig:0,ranges:[],other:0,intervals:[],syncDelays:[]};let openList,openCrawl;
 const list=opt.hold?new Promise(r=>openList=r):Promise.resolve(),crawl=opt.hold?new Promise(r=>openCrawl=r):Promise.resolve();
 let allowDB;
 if(opt.mockCareDB){
@@ -61,7 +61,21 @@ axios.get=async(raw,opts={})=>{
   return {data:await picture,headers:{'content-type':'image/jpeg'}};}
  log.other++;throw Error('external access blocked in test');
 };
-process.on('message',({op,rid,value})=>{if(op==='list')openList?.();else if(op==='crawl')openCrawl?.();else if(op==='count')count=value;else if(op==='fail')fail=value;else if(op==='db')allowDB?.();else if(op==='qrImage')releasePhoto?.();process.send({rid,value:log});});
+// 동기화 예약을 관찰하고, 제어를 요청한 격리 시험만 10/30분을 기다리지 않고 실제 콜백을 실행한다.
+let scheduledSync=null;
+const nativeTimeout=global.setTimeout, nativeClear=global.clearTimeout;
+global.setTimeout=function(fn,ms,...args){
+ const timer=nativeTimeout(fn,ms,...args);
+ if(ms===600_000 || ms===1_800_000){log.syncDelays.push(ms);if(opt.controlSync)scheduledSync={timer,run:()=>fn(...args)};}
+ return timer;
+};
+global.clearTimeout=function(timer){if(scheduledSync?.timer===timer)scheduledSync=null;return nativeClear(timer);};
+process.on('message',({op,rid,value})=>{
+ if(opt.controlSync && op==='tickSync' && scheduledSync){const next=scheduledSync;clearTimeout(next.timer);next.run();}
+ if(opt.controlSync && op==='providerPhotos' && ['popfile1','popfile2'].includes(value.field)){
+  (opt.rows ||= {})[value.index]={...opt.rows?.[value.index],[value.field]:value.url};opt.qrExtras=value.html;
+ }
+ if(op==='list')openList?.();else if(op==='crawl')openCrawl?.();else if(op==='count')count=value;else if(op==='fail')fail=value;else if(op==='db')allowDB?.();else if(op==='qrImage')releasePhoto?.();process.send({rid,value:log});});
 const realInterval=global.setInterval;global.setInterval=function(fn,ms,...args){log.intervals.push(ms);return realInterval(fn,ms,...args);};
 const listen=http.Server.prototype.listen;http.Server.prototype.listen=function(...args){this.prependListener('request',req=>{if(req.url.startsWith('/api/animals'))log.animalsIn++;});this.once('listening',()=>process.send({ready:this.address().port}));return listen.call(this,0,'127.0.0.1',args.at(-1));};
 local('./server/server.js');

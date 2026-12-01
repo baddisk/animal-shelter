@@ -67,6 +67,8 @@ function formatDate8(d) {
 
 // ---------- 로그인/로그아웃 ----------
 function showLogin() {
+  lastSyncStatus = null; syncStatusFailed = false; syncRead = null;
+  setSyncBusy(false); renderSyncStatus();
   ++adminListRequest;++recordRequest;animals=[];selected=null;record=null;editingLogId=null;instagramDraft=null;
   adminListReady=false;adminListError='';adminListDay='';statusBusy.clear();
   ++statsRequest; statsLoaded=false; statsData=null; statsStatusDirty=false;
@@ -115,30 +117,63 @@ async function adminLogout() {
 }
 
 // ---------- 개체 목록 ----------
-function showSyncStatus(s) {
-  const clock = s.syncedAt ? new Intl.DateTimeFormat('ko-KR', {timeZone:'Asia/Seoul', hour:'2-digit', minute:'2-digit', hourCycle:'h23'}).format(new Date(s.syncedAt)) : '아직 없음';
-  document.getElementById('syncInfo').textContent = `마지막 동기화 ${clock} · 크롤링 대상 ${s.crawlTargets ?? 0}마리` +
-    (s.running ? ' · 동기화 중' : '') + (s.diskOK === false ? ' · 디스크 저장 실패' : '');
+const syncClock = new Intl.DateTimeFormat('ko-KR', {timeZone:'Asia/Seoul', hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
+let lastSyncStatus = null, syncStatusFailed = false, syncRead = null, syncingNow = false;
+function syncTimeLabel(stamp, now = Date.now()) {
+  const at = Date.parse(stamp);
+  if (!Number.isFinite(at)) return '아직 없음';
+  const minutes = Math.max(0, Math.floor((now - at) / 60_000));
+  return `${syncClock.format(at)} (${minutes}분 전)`;
 }
-let syncingNow = false;
+function renderSyncStatus() {
+  const s = lastSyncStatus, el = document.getElementById('syncInfo');
+  let text = s ? `마지막 동기화 ${syncTimeLabel(s.syncedAt)} · 크롤링 대상 ${s.crawlTargets ?? 0}마리`
+    : syncStatusFailed ? '동기화 상태를 확인할 수 없습니다.' : '마지막 동기화 확인 중…';
+  if (syncingNow || (s?.running && !syncStatusFailed)) text += ' · 동기화 중';
+  if (s?.diskOK === false) text += ' · 디스크 저장 실패';
+  if (s && syncStatusFailed) text += ' · 최신 상태 확인 실패';
+  if (el && el.textContent !== text) el.textContent = text;
+}
+function showSyncStatus(status) {
+  lastSyncStatus = status; syncStatusFailed = false; renderSyncStatus();
+}
+function setSyncBusy(busy) {
+  syncingNow = busy;
+  const btn = document.getElementById('syncNow');
+  if (btn) { btn.disabled = busy; btn.textContent = busy ? '동기화 중…' : '지금 동기화'; }
+}
 async function loadSyncStatus() {
-  if (!token || syncingNow) return;
-  try { showSyncStatus(await api('/api/admin/sync', {cache:'no-store'})); }
-  catch (_) { document.getElementById('syncInfo').textContent = '동기화 상태를 확인할 수 없습니다.'; }
+  if (!token || syncRead) return;
+  const session = token, request = Symbol();
+  syncRead = request;
+  try {
+    const status = await api('/api/admin/sync', {cache:'no-store'});
+    if (syncRead === request && token === session) showSyncStatus(status);
+  } catch (_) {
+    if (syncRead === request && token === session) { syncStatusFailed = true; renderSyncStatus(); }
+  } finally { if (syncRead === request) syncRead = null; }
 }
 async function syncNow() {
-  if (syncingNow) return;
-  syncingNow = true;
-  const btn = document.getElementById('syncNow');
-  btn.disabled = true; btn.textContent = '동기화 중…';
+  if (!token || syncingNow) return;
+  const session = token;
+  syncRead = null; setSyncBusy(true); renderSyncStatus();
   try {
     const result = await api('/api/admin/sync', {method:'POST', cache:'no-store'});
-    showSyncStatus(result); await loadAnimals();
-    toast(result.diskOK ? '동기화가 끝났습니다.' : '목록은 갱신됐지만 디스크에 저장하지 못했습니다.');
-  } catch (e) { toast(e.message || '동기화하지 못했습니다.'); }
-  finally { syncingNow = false; btn.disabled = false; btn.textContent = '지금 동기화'; loadSyncStatus(); }
+    if (session !== token) return;
+    syncRead = null; showSyncStatus(result); await loadAnimals();
+    if (session === token) toast(result.diskOK ? '동기화가 끝났습니다.' : '목록은 갱신됐지만 디스크에 저장하지 못했습니다.');
+  } catch (e) { if (session === token) toast(e.message || '동기화하지 못했습니다.'); }
+  finally {
+    if (session === token) { setSyncBusy(false); renderSyncStatus(); loadSyncStatus(); }
+  }
 }
-setInterval(() => { if (!document.hidden && token) loadSyncStatus(); }, 60_000);
+function tickSyncStatus() {
+  if (document.hidden || !token) return;
+  renderSyncStatus(); // 느린 조회나 긴 수집 중에도 마지막으로 확인된 시각의 경과 분은 먼저 갱신한다.
+  loadSyncStatus();   // 읽기 전용 GET. 실제 수집은 버튼을 누른 POST에서만 강제한다.
+}
+setInterval(tickSyncStatus, 60_000);
+document.addEventListener?.('visibilitychange', tickSyncStatus);
 let adminListRequest=0, adminListReady=false, adminListError='', adminListDay='';
 async function loadAnimals() {
   const request=++adminListRequest, session=token;
