@@ -4,6 +4,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const dataPath = require('../lib/dataPath');
 const shelterContact = require('../js/shelterContact');
+const {canonicalPhoto, validNotice, SLOTS} = require('./noticePhotos');
 
 const seoulHour = new Intl.DateTimeFormat('en-US', {timeZone:'Asia/Seoul', hour:'2-digit', hourCycle:'h23'});
 function nextDelayMs(ms = Date.now()) {
@@ -80,6 +81,8 @@ function sameInput(previous, input) {
 }
 function recentlyTried(prev, input, ms) {
   if (!prev) return false;
+  // 구버전이 imageView?f=를 모두 버렸을 수 있는 빈 성공 기록은 배포 뒤 첫 기회에 한 번 재확인한다.
+  if (!prev.galleryRead && prev.crawledAt && !prev.attemptedAt && !prev.images.length) return false;
   const stamp = Date.parse(prev.attemptedAt || prev.crawledAt);
   // 실패 직후에는 마지막 성공 사진이 아니라 실패한 시도의 입력과 비교한다.
   const previous = prev.attemptedAt ? {
@@ -124,7 +127,7 @@ function filterAnimals(items, q = {}) {
 function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResizedImage, shareIdOf, shortCodeOf,
   snapshotFile = dataPath('animals-snapshot.json'), now = Date.now, wait = sleep,
   setTimer = setTimeout, clearTimer = clearTimeout }) {
-  let snap = { items: [], extra: Object.create(null), syncedAt: null, crawlTargets: 0 };
+  let snap = {items:[], extra:Object.create(null), photoSlots:Object.create(null), syncedAt:null, crawlTargets:0};
   let diskItems = []; // 목록 갱신 때 한 번만 개인정보 제외 사본을 만들어 크롤링 중 재사용
   let flight = null, warming = null, timer = null, lastDemand = -Infinity, diskOK = true;
   let started = false, lastCrawlEnd = -Infinity;
@@ -140,7 +143,17 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
   function prune(today) {
     const targets = snap.items.filter(a => needsCrawl(a, today));
     const keep = new Set(targets.map(noOf));
-    for (const no of Object.keys(snap.extra)) if (!keep.has(no)) delete snap.extra[no];
+    for (const [no, rec] of Object.entries(snap.extra)) {
+      if (!keep.has(no) || (rec.noticeNo && rec.noticeNo !== byNo.get(no)?.noticeNo)) delete snap.extra[no];
+    }
+    // 공고가 끝나도 같은 원본을 가리키는 동안에는 옛 대표 사진으로 돌아가지 않는다.
+    // 목록에서 빠지거나 다른 공고가 되면 제거하고, 수집 대상 밖에서 API가 사진을 바꾸면 그 자리를 돌려준다.
+    for (const [no, saved] of Object.entries(snap.photoSlots)) {
+      const a = byNo.get(no);
+      if (!a || saved.noticeNo !== a.noticeNo) { delete snap.photoSlots[no]; continue; }
+      if (!keep.has(no)) for (const k of SLOTS) if (saved[k] && saved[k].api !== photoRef(a[k])) delete saved[k];
+      if (!SLOTS.some(k=>saved[k])) delete snap.photoSlots[no];
+    }
     snap.crawlTargets = targets.length;
     return targets;
   }
@@ -155,6 +168,8 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
       for (const [no, rec] of Object.entries(c.extra || {})) {
         if (!rec || !Array.isArray(rec.images)) continue;
         const row={images:rec.images.map(cachePhoto).filter(Boolean)};
+        if (rec.galleryRead === true) row.galleryRead=true;
+        if (validNotice(rec.noticeNo)) row.noticeNo=rec.noticeNo;
         for (const k of ['crawledAt','attemptedAt']) if (typeof rec[k]==='string' && Number.isFinite(Date.parse(rec[k]))) row[k]=new Date(rec[k]).toISOString();
         for (const k of ['updTm','attemptedUpdTm']) if (typeof rec[k]==='string' && rec[k].length<=64) row[k]=rec[k];
         // 구버전에는 이 필드들이 없다. 알 수 없는 값을 현재 목록에서 추측하지 않고 다음 수집에서 채운다.
@@ -163,12 +178,25 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
         }
         extra[no]=row;
       }
+      // 원본과 표시 슬롯은 따로 복구한다. 디스크에서 읽은 자유 입력/원본 HTML/세션은 노출하지 않는다.
+      const photoSlots = Object.create(null);
+      for (const a of items) {
+        const no=noOf(a), saved=c.photoSlots?.[no];
+        if (!no || !validNotice(a.noticeNo) || saved?.noticeNo !== a.noticeNo) continue;
+        const checked={noticeNo:a.noticeNo};
+        for (const k of SLOTS) {
+          const entry=saved[k], url=canonicalPhoto(entry?.url);
+          if (!url || url !== entry.url || typeof entry.api !== 'string') continue;
+          checked[k]={url, api:/^sha256:[a-f0-9]{64}$/.test(entry.api) ? entry.api : photoRef(entry.api)};
+        }
+        if (SLOTS.some(k=>checked[k])) photoSlots[no]=checked;
+      }
       diskItems=items;
       const restored=items.map(a=>{
         const contact=shelterContact.registered(a);
         return contact ? {...a,careNm:contact.name,orgNm:contact.org,careTel:contact.phone} : a;
       });
-      snap = { items:restored, syncedAt:c.syncedAt, extra, crawlTargets:0 };
+      snap = {items:restored, syncedAt:c.syncedAt, extra, photoSlots, crawlTargets:0};
       indexItems(); prune(kstToday(now()));
     } catch (err) { if (err.code !== 'ENOENT') console.warn('[sync] 스냅샷을 읽지 못해 다시 동기화합니다.'); }
   }
@@ -188,23 +216,33 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
     return { syncedAt: snap.syncedAt, crawlTargets: snap.crawlTargets, total: snap.items.length,
       running: !!flight, diskOK };
   }
+  // 호출자는 표시용 사본만 받는다. 재수집 비교/F2와 QR 원본 선택기는 원래 API 자리를 유지한다.
+  function forDisplay(a) {
+    const saved=snap.photoSlots[noOf(a)];
+    if (!saved || saved.noticeNo !== a.noticeNo) return a;
+    const out={...a};
+    for (const k of SLOTS) if (saved[k]) out[k]=saved[k].url;
+    return out;
+  }
   function getImages(no) {
     const a = byNo.get(String(no));
     return a && needsCrawl(a, kstToday(now())) ? (snap.extra[no]?.images || []) : [];
   }
   // 목록 응답과 독립된 기존 예열 작업 하나에서 두 단계를 순서대로 처리한다.
   async function prewarmThumbnails(list) {
-    for (const a of list.slice(0, 24)) {
+    for (const raw of list.slice(0, 24)) {
+      const a=forDisplay(raw);
       const photo=Array.from({length:8}, (_,i)=>a['popfile'+(i+1)]).find(Boolean);
       if (!/^https?:\/\//i.test(photo || '')) continue; // 로컬 정적 파일은 프록시가 필요 없다.
       try { await getResizedImage(photo, 400); } catch (_) { /* 다음 사진 */ }
     }
     // 화면상 두 번째 사진을 선택한다. API 사진이 모자라면 이미 저장된 추가 주소만 읽는다.
     const seen = new Set();
-    for (const a of list.slice(0, 8)) {
+    for (const raw of list.slice(0, 8)) {
+      const a=forDisplay(raw);
       const photos = Array.from({ length: 8 }, (_, i) => a['popfile' + (i + 1)])
         .filter(v => typeof v === 'string' && (/^https?:\/\//i.test(v) || v.startsWith('/')));
-      if (photos.length < 2 && byNo.get(noOf(a)) === a) {
+      if (photos.length < 2 && byNo.get(noOf(raw)) === raw) {
         const keys = new Set(photos.map(galleryKey));
         for (const extra of getImages(noOf(a))) { // 메모리 조회, 크롤러를 호출하지 않는다.
           const key = galleryKey(extra);
@@ -247,12 +285,32 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
       if (!needsCrawl(a, kstToday(now()))) continue;
       const at = new Date(now()).toISOString();
       try {
-        const images = await crawlDetailImages(no);
-        if (!Array.isArray(images)) throw new Error('no response');
-        snap.extra[no] = {images:images.map(cachePhoto).filter(Boolean), crawledAt:new Date(now()).toISOString(), ...input};
+        const result = await crawlDetailImages(no, a.noticeNo);
+        const urls = Array.isArray(result) ? result : result?.images;
+        if (!Array.isArray(urls)) throw new Error('no response');
+        let images = urls.map(cachePhoto).filter(Boolean);
+        if (result.slots && SLOTS.some(k=>result.slots[k])) {
+          if (!validNotice(result.noticeNo) || result.noticeNo !== a.noticeNo) throw new Error('notice mismatch');
+          const prior=snap.photoSlots[no];
+          // 일부 자리만 읽혔으면 같은 공고에서 마지막으로 확인한 나머지 자리를 보존한다.
+          const saved=prior?.noticeNo===a.noticeNo ? {...prior} : {noticeNo:a.noticeNo};
+          for (const k of SLOTS) {
+            if (!result.slots[k]) continue;
+            const url=canonicalPhoto(result.slots[k]);
+            if (!url || !images.includes(url)) throw new Error('invalid photo slot');
+            saved[k]={url, api:input[k]};
+          }
+          images=[...new Set([...SLOTS.map(k=>saved[k]?.url).filter(Boolean), ...images])].slice(0,16);
+          snap.photoSlots[no]=saved; // 전체 검증이 끝난 뒤에만 한꺼번에 공개
+        } else if (snap.photoSlots[no]) {
+          throw new Error('unconfirmed layout'); // 기존에 확인했던 자리를 로그인/오류/구형 HTML로 덮지 않는다.
+        }
+        snap.extra[no] = {images, galleryRead:true, ...(validNotice(a.noticeNo) ? {noticeNo:a.noticeNo} : {}),
+          crawledAt:new Date(now()).toISOString(), ...input};
       } catch (_) {
         // 장애로 기존 사진을 지우지 않는다. 다음 개체로 넘어가되 새 주소가 오면 즉시 다시 시도한다.
-        snap.extra[no] = {images:[], ...prev, attemptedAt:at, attemptedUpdTm:input.updTm,
+        snap.extra[no] = {images:[], ...prev, ...(validNotice(a.noticeNo) ? {noticeNo:a.noticeNo} : {}),
+          attemptedAt:at, attemptedUpdTm:input.updTm,
           attemptedPopfile1:input.popfile1, attemptedPopfile2:input.popfile2};
       }
       cycle.forcedSeen?.set(no, input);
@@ -328,7 +386,7 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
     started = true;
     loadFromDisk(); runSync();
   }
-  return { start, runSync, refreshForRead, refreshForShareMiss, loadFromDisk, getSnapshot: () => snap, getStatus, getImages,
+  return { start, runSync, refreshForRead, refreshForShareMiss, loadFromDisk, getSnapshot: () => snap, getStatus, getImages, forDisplay,
     findByShareId: id => byShare.get(String(id).trim().toLowerCase()) || null,
     findByShortCode: code => byCode.get(String(code).trim().toLowerCase()) || null };
 }

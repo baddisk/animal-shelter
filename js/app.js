@@ -413,6 +413,7 @@ function readListCache() {
 function cachedCard(a) {
   const contact=window.CarelinkShelterContact?.registered(a);
   const r=contact ? {shelterContactId:contact.id} : {};
+  if (a.cardPhotoFit === 'contain') r.cardPhotoFit = 'contain'; // 공개 표지의 표시 방식만 캐시에 남긴다.
   const post=instagramUrlOf(a);if(post)r.instagramUrl=post; // 정규 게시물 주소만, 쿼리/방문자 정보 제외
   const fields='desertionNo noticeNo happenDt noticeSdt noticeEdt processState updTm upKindCd upKindNm kindCd kindNm kindFullNm age weight sexCd neuterYn colorCd customStatus statusUpdatedAt logCount shareId shortCode'.split(' ');
   for(const k of fields) if (typeof a[k]==='number' || (typeof a[k]==='string' && a[k].length<=160 && !/[<>@\r\n]/.test(a[k]) &&
@@ -741,16 +742,19 @@ function renderPage(isAppend = false) {
     const badge = badgeFor(animal);
     const logCount = animal.logCount || 0;
     const mngSuffix = getDesertionNo(animal).slice(-5); // 관리번호 뒷자리 5자리
+    const whole = animal.cardPhotoFit === 'contain';
+    const labels = `<span class="card-badge ${badge.cls}" title="${escapeHtml(animal.processState || '')}">${badge.text}</span>
+          <span class="card-kind">${escapeHtml(kindText)}</span>
+          ${instagramUrlOf(animal)?'<span class="card-insta-mark" role="img" aria-label="인스타그램 게시물 있음" title="인스타그램 게시물 있음">▶</span>':''}
+          ${logCount > 0 ? `<span class="card-news-pill" title="케어 기록 ${logCount}건"><i class="far fa-newspaper"></i> ${logCount}</span>` : ''}`;
 
     return `
       <div class="animal-card" data-animal-key="${escapeHtml(getDesertionNo(animal) || animal.noticeNo || '')}" onclick="showDetail(${realIndex}, { card: this })">
-        <div class="card-image">
+        <div class="card-image${whole ? ' card-image-whole' : ''}">
           <img src="${imgSrc}"${imgSrc2x ? ` srcset="${imgSrc} 1x, ${imgSrc2x} 2x"` : ''} alt="${escapeHtml(kindText)}" loading="lazy" decoding="async" onerror="handleImgError(this)">
-          <span class="card-badge ${badge.cls}" title="${escapeHtml(animal.processState || '')}">${badge.text}</span>
-          <span class="card-kind">${escapeHtml(kindText)}</span>
-          ${instagramUrlOf(animal)?'<span class="card-insta-mark" role="img" aria-label="인스타그램 게시물 있음" title="인스타그램 게시물 있음">▶</span>':''}
-          ${logCount > 0 ? `<span class="card-news-pill" title="케어 기록 ${logCount}건"><i class="far fa-newspaper"></i> ${logCount}</span>` : ''}
+          ${whole ? '' : labels}
         </div>
+        ${whole ? `<div class="card-photo-labels">${labels}</div>` : ''}
         <div class="card-body">
           <div class="card-title-row">
             <h3>${escapeHtml(animal.noticeNo || '공고번호 미상')}</h3>

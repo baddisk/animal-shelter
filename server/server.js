@@ -8,6 +8,7 @@ const pkg = require('../package.json');
 const dataPath = require('../lib/dataPath');
 const { createAnimalSync, apiPhotoCount, filterAnimals, CRAWL_DELAY_MS } = require('../services/animalSync');
 const { registerQrRoutes } = require('./qrRoutes');
+const {readNoticePhotos, canonicalPhoto} = require('../services/noticePhotos');
 const { normalize: normalizeInstagramUrl } = require('../js/instagramPost');
 const careDate = require('../js/careLogDate');
 const { shareFromCode, inNotice, QrError } = require('../services/qrPhoto');
@@ -216,8 +217,13 @@ function enrichItem(item) {
   const rec = key ? db.animals[key] : null;
   const logs = Array.isArray(rec?.logs) ? rec.logs : [];
   const last = careDate.latest(logs); // 예전 문서의 배열 순서를 가정하지 않는다.
+  const shown = animalSync.forDisplay(item);
+  const first = shown.popfile1 ? 1 : shown.popfile2 ? 2 : 0, k = 'popfile'+first;
+  // QR가 있는 자리 또는 공식 표지가 API와 다른 실제 파일일 때만 모서리를 자르지 않는다.
+  // 같은 파일의 API/공식 호스트 차이만으로 일반 카드의 레이아웃을 바꾸지 않는다.
+  const whole = first && (rec?.qrSlot === first || (shown[k] !== item[k] && shown[k] !== canonicalPhoto(item[k])));
   return {
-    ...item,
+    ...shown, ...(whole ? {cardPhotoFit:'contain'} : {}), // 관리 기록이 아닌 공개 표시 방식만
     customStatus: rec?.status || null,          // null | 'foster' | 'adopting' | 'confirmed'
     statusUpdatedAt: rec?.statusUpdatedAt || null,
     instagramUrl: normalizeInstagramUrl(rec?.instagramUrl),
@@ -409,7 +415,7 @@ async function buildStats(days) {
     const items = await getAllAnimals();
     for (const it of items) {
       const k = String(it.desertionNo || it.desertionNO || it.noticeNo || '').trim();
-      if (k) lookup.set(k, it);
+      if (k) lookup.set(k, animalSync.forDisplay(it));
     }
   } catch (_) { /* 외부 API 실패해도 통계는 나와야 한다 */ }
 
@@ -548,7 +554,8 @@ function pendingShare(res) {
   return res.set('Cache-Control', 'no-store').redirect(302, '/?share=pending');
 }
 
-function ogTagsFor(req, animal) {
+function ogTagsFor(req, rawAnimal) {
+  const animal = animalSync.forDisplay(rawAnimal);
   const origin = absoluteOrigin(req);
   const shareId = shareIdOf(animal);
   const kind = kindTextOf(animal);
@@ -559,7 +566,8 @@ function ogTagsFor(req, animal) {
   if (animal.happenPlace) bits.push(`${animal.happenPlace} 구조`);
   if (animal.age) bits.push(animal.age);
   if (animal.weight) bits.push(String(animal.weight).replace(/\(Kg\)/i, 'kg'));
-  const photoCount = apiPhotoCount(animal) + animalSync.getImages(animalKeyOf(animal)).length;
+  const gallery = qrPhotoUrls(animal);
+  const photoCount = gallery.length;
   const photoText = photoCount > 1 ? `사진 ${photoCount}장과 상세정보를 확인하세요` : '사진과 상세정보를 확인하세요';
   const desc = `${bits.join(' · ')} · ${photoText}`;
 
@@ -569,7 +577,7 @@ function ogTagsFor(req, animal) {
   // KAWIS의 물리적 자리 번호다. 원본 선택기의 중복 제거 후 번호와 혼동하지 않는다.
   const skip = uploaded===1 || uploaded===2 ? animal['popfile'+uploaded] : null;
   const skipKey = skip && (qrLocalSource(skip) || providerImageUrl(skip)) ? qrPhotoKey(skip) : null;
-  const pop = qrPhotoUrls(animal).find(src=>!skipKey || qrPhotoKey(src)!==skipKey) || '';
+  const pop = gallery.find(src=>!skipKey || qrPhotoKey(src)!==skipKey) || '';
   const ogImage = !pop ? ''
     : String(pop).startsWith('/')
       ? `${origin}${pop}`
@@ -910,28 +918,6 @@ function filenameOf(url) {
   return u.toLowerCase();
 }
 
-function dedupeKeepOrder(urls) {
-  const out = [];
-  const seen = new Set();
-  for (const raw of urls) {
-    const url = sanitizeUrl(raw);
-    if (!providerImageUrl(url)) continue;
-
-    const isShelterFile = /\/files\/shelter\//i.test(url);
-    const isImageView = /\/front\/fileMng\/imageView\.do/i.test(url);
-    const isDownload = /fileDownload/i.test(url) && /f_id=\d+/i.test(url);
-
-    if (!isShelterFile && !isImageView && !isDownload) continue;
-    if (/\/(?:logo|banner|common)\//i.test(url)) continue;
-
-    const key = filenameOf(url);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(url);
-  }
-  return out;
-}
-
 async function fetchOpenApi(endpoint, params = {}) {
   const serviceKey = process.env.API_KEY;
   if (!serviceKey) throw new Error('.env 파일에 API_KEY가 없습니다.');
@@ -1195,34 +1181,12 @@ async function fetchDetailHtml(desertionNo) {
   }
   const html = String(response.data || '');
   if (!/<(?:html|body|img)\b/i.test(html)) throw new Error('상세 페이지 없음');
-  return decodeHtmlEntities(html);
+  return html; // HTML 속성의 엔티티는 HTML 파서가 한 번만 해석한다.
 }
 
-function extractShelterPathsFromHtml(html) {
-  const found = [];
-  const patterns = [
-    /<img\b[^>]*?\bsrc\s*=\s*["']([^"']*(?:files\/shelter|imageView\.do|fileDownload)[^"']*)["']/gi,
-    /(?:src|data-src|data-original|data-lazy)\s*=\s*["']([^"']*(?:files\/shelter|imageView\.do|fileDownload)[^"']*)["']/gi,
-    /(?:https?:\/\/(?:www\.)?animal\.go\.kr)?\/(?:files\/shelter\/[A-Za-z0-9_./-]+\.(?:jpe?g|png|gif|webp)|front\/fileMng\/imageView\.do[^\s"'<>]*)/gi
-  ];
-  for (const re of patterns) {
-    let m;
-    while ((m = re.exec(html)) !== null) found.push(m[1] || m[0]);
-  }
-  return dedupeKeepOrder(found);
-}
-
-// T8의 HTML 추출기를 사용하되, 페이지 전체에서 서로 다른 파일의 ID와 순번을 짝짓지 않는다.
-// 실제 공개된 링크 또는 같은 다운로드 호출에 명시된 (파일 ID, 순번) 쌍만 수집한다.
-async function crawlDetailImages(no) {
+async function crawlDetailImages(no, noticeNo) {
   if (DEMO) return MOCK_EXTRA_IMAGES[no] || [];
-  const html = await fetchDetailHtml(no);
-  const paths = extractShelterPathsFromHtml(html);
-  const pairs = /\bfn_fileDownload\s*\(\s*["']?(\d{5,24})["']?\s*,\s*["']?(\d{1,3})["']?\s*[,)]/gi;
-  for (const [,id,seq] of html.matchAll(pairs)) {
-    paths.push(`https://www.animal.go.kr/query.do?pid=desertion_shelter&cmd=fileDownload&f_id=${id}&f_seq=${seq}`);
-  }
-  return dedupeKeepOrder(paths).slice(0,16);
+  return readNoticePhotos(await fetchDetailHtml(no), noticeNo);
 }
 app.get('/api/detail-images', (req, res) => {
   const no = String(req.query.desertionNo || '').trim();
@@ -1314,6 +1278,18 @@ function qrPhotoUrls(a, extras=animalSync.getImages(animalKeyOf(a))) {
   }
   return [...unique.values()];
 }
+// QR 생성은 API 원본 우선. 이미 QR를 올렸다고 기록한 자리에만 새 합성본을 중복 후보로 넣지 않는다.
+function qrOriginalPhotos(a, extras=animalSync.getImages(animalKeyOf(a))) {
+  const slot=getRec(animalKeyOf(a))?.qrSlot;
+  if (slot === 1 || slot === 2) {
+    const k='popfile'+slot, src=a[k], shown=animalSync.forDisplay(a)[k];
+    if (shown && shown !== src && (qrLocalSource(src) || providerImageUrl(src))) {
+      const replacement=qrPhotoKey(shown);
+      extras=extras.filter(u=>(qrLocalSource(u) || providerImageUrl(u)) && qrPhotoKey(u)!==replacement);
+    }
+  }
+  return qrPhotoUrls(a,extras);
+}
 function qrSourceKey(url){return imgKey(url,0).slice(0,16);}
 async function qrOriginal(src) {
   if(providerImageUrl(src))return (await getOriginalImage(src)).buf; // 프록시의 폭 0 캐시·원본 함수, 400/1000 변형 아님
@@ -1331,7 +1307,7 @@ function calendarDate(value) {
   const iso=raw.slice(0,4)+'-'+raw.slice(4,6)+'-'+raw.slice(6), ms=Date.parse(iso+'T00:00:00Z');
   return Number.isFinite(ms) && new Date(ms).toISOString().slice(0,10)===iso ? {raw,ms} : null;
 }
-registerQrRoutes({app,requireAdmin,dbReady,getRec,keyOf:animalKeyOf,writeFields:writeQrFields,original:qrOriginal,photos:qrPhotoUrls,sourceKey:qrSourceKey,
+registerQrRoutes({app,requireAdmin,dbReady,getRec,keyOf:animalKeyOf,writeFields:writeQrFields,original:qrOriginal,photos:qrOriginalPhotos,sourceKey:qrSourceKey,
   today:()=>todayStr().replace(/-/g,''),
   items:async()=>{
     if(!getAllAnimals().length)await animalSync.refreshForRead();
@@ -1347,7 +1323,7 @@ registerQrRoutes({app,requireAdmin,dbReady,getRec,keyOf:animalKeyOf,writeFields:
       photoCount:Math.max(apiPhotoCount(a) || (a.popfile?1:0),extras.length),
       photoNote:typeof rec?.photoNote==='string'?rec.photoNote:'', noticePhase, noticeEnd:end?.raw || null,
       daysInCare:intake && today && intake.ms<=today.ms?(today.ms-intake.ms)/86400000:null,
-      qrPhotos:qrPhotoUrls(a,extras).slice(0,8).map(src=>({v:qrSourceKey(src),thumb:qrLocalSource(src)?src:'/api/image-proxy?url='+encodeURIComponent(src)+'&w=160'}))};
+      qrPhotos:qrOriginalPhotos(a,extras).slice(0,8).map(src=>({v:qrSourceKey(src),thumb:qrLocalSource(src)?src:'/api/image-proxy?url='+encodeURIComponent(src)+'&w=160'}))};
   }
 });
 app.get('/api/animals', async (req, res, next) => {
