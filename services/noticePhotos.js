@@ -3,7 +3,8 @@ const { parse } = require('parse5');
 
 const ORIGIN = 'https://www.animal.go.kr';
 const SLOTS = Object.freeze(['popfile1', 'popfile2']);
-const file = /^\/files\/shelter\/(?:[a-z\d_-]+\/){0,6}[a-z\d_-]+\.(?:jpe?g|png|gif|webp)$/i;
+// 일부 사진 파일명에는 948[1].jpg처럼 [숫자] 꼬리표가 붙는다. 꼬리표가 있어도 보호소 사진으로 인정한다.
+const file = /^\/files\/shelter\/(?:[a-z\d_-]+\/){0,6}[a-z\d_-]+(?:\[\d+\])?\.(?:jpe?g|png|gif|webp)$/i;
 const viewer = /^\/front\/fileMng\/imageView\.do(?:;jsessionid=[\w.-]{1,256})?$/i;
 const apiPrefix = '/openapi/service/rest/fileDownloadSrvc';
 const noticePattern = /^[가-힣A-Za-z0-9]+(?:-[가-힣A-Za-z0-9]+)*-\d{4}-\d{5}$/u;
@@ -118,4 +119,56 @@ function readNoticePhotos(html, expectedNotice) {
   if (!images.size) throw Error('no verified photo links');
   return {images:[...images]};
 }
-module.exports = {readNoticePhotos, canonicalPhoto, validNotice, SLOTS};
+// 보호동물 상세 페이지에서 imageView.do?f=... 사진만 순서대로 뽑는다.
+// 주소 중간에 ;jsessionid=... 세션 꼬리표가 있어도/없어도 찾고, 결과에는 세션 꼬리표를 넣지 않는다.
+function extractKawisPhotos(html) {
+  if (typeof html !== 'string' || !html) return [];
+  const re = /imageView\.do(?:;jsessionid=[^?"'\s]*)?\?f=([^"'&\s<>]+)/gi;
+  const seen = new Set();
+  const out = [];
+  let m;
+  while ((m = re.exec(html))) {
+    let f = m[1];
+    try { f = decodeURIComponent(f); } catch (_) {}
+    if (!/^\/files\/shelter\//.test(f)) continue; // 보호소 사진만
+    if (seen.has(f)) continue; // 썸네일·큰 사진 중복 제거 (페이지 순서 유지)
+    seen.add(f);
+    out.push(`https://www.animal.go.kr/front/fileMng/imageView.do?f=${f}`); // 세션 꼬리표 없는 깨끗한 주소
+  }
+  return out;
+}
+// 보호동물 페이지 전용 읽기: 추출한 사진이 있으면 그 순서·개수를 그대로 쓰고(8장 등),
+// 대표/얼굴 자리(popfile1/2)는 같은 공고번호 문구가 있는 첫 사진으로만 정한다.
+// 다른 공고의 사진이 섞인 페이지는 실패로 보고, 사진이 0장이면 기존 검증 읽기 후 그래도 없으면 실패다.
+function protectionSlots(html, expectedNotice, photoSet) {
+  if (!validNotice(expectedNotice)) return null;
+  const slots = {};
+  let abort = false, mismatch = false;
+  walk(parse(html), n => {
+    if (abort || mismatch || n.tagName !== 'img') return;
+    const link = ancestor(n, p => p.tagName === 'a');
+    let labels;
+    try { labels = [attr(n, 'alt'), attr(link, 'title')].map(photoLabel).filter(Boolean); }
+    catch (_) { abort = true; return; } // 깨진 문구면 자리 판정을 포기한다(사진 목록은 그대로 쓸 수 있다).
+    if (labels.some(l => l.notice !== expectedNotice)) { mismatch = true; return; }
+    const roles = new Set(labels.map(l => l.role).filter(Boolean));
+    if (roles.size > 1) { abort = true; return; }
+    const slot = labels.find(l => l.slot)?.slot;
+    if (!slot || slots[slot]) return; // 같은 역할 문구가 여러 장 붙으면 첫 번째 사진을 대표로 한다.
+    const url = imageUrls(n, link)[0];
+    if (url && photoSet.has(url)) slots[slot] = url;
+  });
+  if (mismatch) throw Error('notice photo mismatch');
+  if (abort || !SLOTS.some(k => slots[k])) return null;
+  return slots;
+}
+function readProtectionPhotos(html, expectedNotice) {
+  if (typeof html !== 'string' || !html) throw Error('no verified photo links');
+  const images = [...new Set(extractKawisPhotos(html).map(canonicalPhoto).filter(Boolean))];
+  if (!images.length) return readNoticePhotos(html, expectedNotice); // imageView가 아닌 옛 양식은 기존 검증 읽기를 쓴다.
+  const slots = protectionSlots(html, expectedNotice, new Set(images));
+  // galleryRead는 "보호동물 페이지에서 사진 위치를 확인했다"는 표시다. 슬롯이 없을 때도
+  // 기존 대표 자리를 지우지 않고 사진 목록만 교체할 수 있게 동기화 계층이 구분한다.
+  return slots ? {noticeNo: expectedNotice, slots, images, galleryRead: true} : {images, galleryRead: true};
+}
+module.exports = {readNoticePhotos, readProtectionPhotos, extractKawisPhotos, canonicalPhoto, validNotice, SLOTS};

@@ -12,6 +12,9 @@ function nextDelayMs(ms = Date.now()) {
   return (hour >= 9 && hour < 20 ? 10 : 30) * 60_000;
 }
 const CRAWL_MIN_GAP_MS = 12 * 60 * 60_000;
+// 보호동물 페이지 추출 방식으로 바꾼 배포 뒤 첫 수집에서 옛 기록을 한 번만 강제 재수집하기 위한 표식.
+// 이 버전이 없는 기록은 배포 후 첫 기회에 다시 수집하고, 수집(성공·실패) 뒤에는 이 버전을 남긴다.
+const CRAWL_VERSION = 2;
 const CRAWL_DELAY_MS = 1500;
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const noOf = a => String(a?.desertionNo || a?.desertionNO || '').trim();
@@ -81,6 +84,8 @@ function sameInput(previous, input) {
 }
 function recentlyTried(prev, input, ms) {
   if (!prev) return false;
+  // 배포 뒤 첫 기회: 옛 수집 버전 기록은 12시간 제한과 관계없이 한 번 다시 수집한다.
+  if (prev.crawlVersion !== CRAWL_VERSION) return false;
   // 구버전이 imageView?f=를 모두 버렸을 수 있는 빈 성공 기록은 배포 뒤 첫 기회에 한 번 재확인한다.
   if (!prev.galleryRead && prev.crawledAt && !prev.attemptedAt && !prev.images.length) return false;
   const stamp = Date.parse(prev.attemptedAt || prev.crawledAt);
@@ -127,7 +132,7 @@ function filterAnimals(items, q = {}) {
 function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResizedImage, shareIdOf, shortCodeOf,
   snapshotFile = dataPath('animals-snapshot.json'), now = Date.now, wait = sleep,
   setTimer = setTimeout, clearTimer = clearTimeout }) {
-  let snap = {items:[], extra:Object.create(null), photoSlots:Object.create(null), syncedAt:null, crawlTargets:0};
+  let snap = {items:[], extra:Object.create(null), photoSlots:Object.create(null), syncedAt:null, crawlTargets:0, crawlFailures:0};
   let diskItems = []; // 목록 갱신 때 한 번만 개인정보 제외 사본을 만들어 크롤링 중 재사용
   let flight = null, warming = null, timer = null, lastDemand = -Infinity, diskOK = true;
   let started = false, lastCrawlEnd = -Infinity;
@@ -155,6 +160,8 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
       if (!SLOTS.some(k=>saved[k])) delete snap.photoSlots[no];
     }
     snap.crawlTargets = targets.length;
+    // 실패로 남았고 그 뒤 성공하지 못한 수집 대상만 센다(관리자 상단 "실패 n건").
+    snap.crawlFailures = targets.filter(a => (snap.extra[noOf(a)]?.failCount || 0) > 0).length;
     return targets;
   }
   function loadFromDisk() {
@@ -170,7 +177,8 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
         const row={images:rec.images.map(cachePhoto).filter(Boolean)};
         if (rec.galleryRead === true) row.galleryRead=true;
         if (validNotice(rec.noticeNo)) row.noticeNo=rec.noticeNo;
-        for (const k of ['crawledAt','attemptedAt']) if (typeof rec[k]==='string' && Number.isFinite(Date.parse(rec[k]))) row[k]=new Date(rec[k]).toISOString();
+        for (const k of ['crawledAt','attemptedAt','lastFailAt']) if (typeof rec[k]==='string' && Number.isFinite(Date.parse(rec[k]))) row[k]=new Date(rec[k]).toISOString();
+        for (const k of ['failCount','crawlVersion']) if (Number.isInteger(rec[k]) && rec[k]>=0 && rec[k]<=9999) row[k]=rec[k];
         for (const k of ['updTm','attemptedUpdTm']) if (typeof rec[k]==='string' && rec[k].length<=64) row[k]=rec[k];
         // 구버전에는 이 필드들이 없다. 알 수 없는 값을 현재 목록에서 추측하지 않고 다음 수집에서 채운다.
         for (const k of ['popfile1','popfile2','attemptedPopfile1','attemptedPopfile2']) {
@@ -196,7 +204,7 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
         const contact=shelterContact.registered(a);
         return contact ? {...a,careNm:contact.name,orgNm:contact.org,careTel:contact.phone} : a;
       });
-      snap = {items:restored, syncedAt:c.syncedAt, extra, photoSlots, crawlTargets:0};
+      snap = {items:restored, syncedAt:c.syncedAt, extra, photoSlots, crawlTargets:0, crawlFailures:0};
       indexItems(); prune(kstToday(now()));
     } catch (err) { if (err.code !== 'ENOENT') console.warn('[sync] 스냅샷을 읽지 못해 다시 동기화합니다.'); }
   }
@@ -213,7 +221,7 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
     }
   }
   function getStatus() {
-    return { syncedAt: snap.syncedAt, crawlTargets: snap.crawlTargets, total: snap.items.length,
+    return { syncedAt: snap.syncedAt, crawlTargets: snap.crawlTargets, crawlFailures: snap.crawlFailures || 0, total: snap.items.length,
       running: !!flight, diskOK };
   }
   // 호출자는 표시용 사본만 받는다. 재수집 비교/F2와 QR 원본 선택기는 원래 API 자리를 유지한다.
@@ -302,16 +310,18 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
           }
           images=[...new Set([...SLOTS.map(k=>saved[k]?.url).filter(Boolean), ...images])].slice(0,16);
           snap.photoSlots[no]=saved; // 전체 검증이 끝난 뒤에만 한꺼번에 공개
-        } else if (snap.photoSlots[no]) {
-          throw new Error('unconfirmed layout'); // 기존에 확인했던 자리를 로그인/오류/구형 HTML로 덮지 않는다.
+        } else if (snap.photoSlots[no] && !(result.galleryRead && images.length)) {
+          throw new Error('unconfirmed layout'); // 확인되지 않은 페이지(무표기·구형 HTML 등)로 기존 대표 자리를 덮지 않는다. 보호동물 페이지에서 확인한 사진이면 목록만 교체하고 자리는 유지한다.
         }
         snap.extra[no] = {images, galleryRead:true, ...(validNotice(a.noticeNo) ? {noticeNo:a.noticeNo} : {}),
-          crawledAt:new Date(now()).toISOString(), ...input};
+          crawledAt:new Date(now()).toISOString(), crawlVersion:CRAWL_VERSION, failCount:0, ...input};
       } catch (_) {
         // 장애로 기존 사진을 지우지 않는다. 다음 개체로 넘어가되 새 주소가 오면 즉시 다시 시도한다.
+        // 실패 횟수와 마지막 실패 시각을 남긴다(성공으로 저장하지 않음). 관리자 상단에 실패 n건으로 표시한다.
         snap.extra[no] = {images:[], ...prev, ...(validNotice(a.noticeNo) ? {noticeNo:a.noticeNo} : {}),
           attemptedAt:at, attemptedUpdTm:input.updTm,
-          attemptedPopfile1:input.popfile1, attemptedPopfile2:input.popfile2};
+          attemptedPopfile1:input.popfile1, attemptedPopfile2:input.popfile2,
+          crawlVersion:CRAWL_VERSION, failCount:Math.min(9999, (prev?.failCount || 0) + 1), lastFailAt:at};
       }
       cycle.forcedSeen?.set(no, input);
       lastCrawlEnd = now();
@@ -390,4 +400,4 @@ function createAnimalSync({ fetchAllAnimalsFromApi, crawlDetailImages, getResize
     findByShareId: id => byShare.get(String(id).trim().toLowerCase()) || null,
     findByShortCode: code => byCode.get(String(code).trim().toLowerCase()) || null };
 }
-module.exports = { createAnimalSync, nextDelayMs, needsCrawl, apiPhotoCount, yearRange, filterAnimals, CRAWL_DELAY_MS, cachePhoto, persistedItem };
+module.exports = { createAnimalSync, nextDelayMs, needsCrawl, apiPhotoCount, yearRange, filterAnimals, CRAWL_DELAY_MS, CRAWL_VERSION, cachePhoto, persistedItem };

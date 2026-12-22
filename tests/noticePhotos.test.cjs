@@ -1,7 +1,7 @@
 'use strict';
 const {test}=require('node:test'), assert=require('node:assert/strict');
 const fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
-const {canonicalPhoto,readNoticePhotos}=require('../services/noticePhotos');
+const {canonicalPhoto,readNoticePhotos,readProtectionPhotos,extractKawisPhotos}=require('../services/noticePhotos');
 const {createAnimalSync,cachePhoto}=require('../services/animalSync');
 const {makeSite,boot,until,id}=require('./fixtures/t2-site.cjs');
 
@@ -22,6 +22,11 @@ test('공식 뷰어의 f 경로만 깨끗한 파일 주소로 바꾼다. 일반 
  for(const u of [wrapper(p1),origin+wrapper(p1),'/front/fileMng/imageView.do?f='+encodeURIComponent(p1),p1,origin+p1,api+p1]){
    assert.equal(canonicalPhoto(u),origin+p1);assert.equal(cachePhoto(canonicalPhoto(u)),origin+p1);
  }
+ // 파일명에 [1] 꼬리표가 붙은 사진도 버리지 않는다(인코딩된 %5B1%5D 포함).
+ const bracket='/files/shelter/2026/12/202612071812948[1].jpg';
+ assert.equal(canonicalPhoto(wrapper(bracket)),origin+bracket);
+ assert.equal(canonicalPhoto(wrapper(bracket.replace('[1]','%5B1%5D'))),origin+bracket);
+ assert.equal(cachePhoto(origin+bracket),origin+bracket);
  for(const u of ['https://other.example'+wrapper(p1),wrapper('https://other.example/photo.jpg'),wrapper('/unrelated/file.jpg'),wrapper(p1)+'&note=fixture',
      wrapper(p1)+'&f='+p2,wrapper(p1+'%3Ftoken%3Dfixture'),wrapper(p1.replace('.jpg','.txt')),origin+p1+'?session=fixture',origin+p1+'#section',null]) assert.equal(canonicalPhoto(u),'');
  assert.equal(cachePhoto(origin+wrapper(p1)), ''); // 기존 전체 저장 허용 목록을 열어 버리지 않는다.
@@ -43,6 +48,34 @@ test('다른 공고, 서로 다른 대표 사진 2장, 슬롯 설명 충돌, 확
 test('옛 양식의 실제 추가 사진·다운로드는 유지하지만 카드 첫 장으로 승격하지 않는다',()=>{
  const page=`<script>var e='<img src="/files/shelter/not-content.jpg">'</script><img data-src="${more}"><button onclick="fn_fileDownload(987654,2)">사진</button>`;
  assert.deepEqual(readNoticePhotos(page,notice),{images:[origin+more,origin+'/query.do?pid=desertion_shelter&cmd=fileDownload&f_id=987654&f_seq=2']});
+});
+test('extractKawisPhotos: jsessionid 유무와 무관하게 f 경로만 뽑고 중복 제거·순서 유지, 세션 꼬리표는 넣지 않는다',()=>{
+ const sid='Xnc8ec7.ABC.aniwas2_servlet_front', a='/files/shelter/2026/12/202612071812948[1].jpg', b='/files/shelter/2026/12/202612191712826.jpg';
+ const html=`<img src="${wrapper(a).replace('FIXTURE_NOT_A_SESSION',sid)}"><a href="${wrapper(a).replace('FIXTURE_NOT_A_SESSION',sid)}">큰 사진</a>`+
+   `<img src="/front/fileMng/imageView.do?f=${b}"><img src="${wrapper(b.replace('.jpg','%5B2%5D.jpg'))}">`+
+   `<img src="${wrapper('/unrelated/photo.jpg')}"><img src="${wrapper(b)}&amp;note=x">`;
+ const out=extractKawisPhotos(html);
+ assert.deepEqual(out,[`https://www.animal.go.kr/front/fileMng/imageView.do?f=${a}`,
+   `https://www.animal.go.kr/front/fileMng/imageView.do?f=${b}`,
+   `https://www.animal.go.kr/front/fileMng/imageView.do?f=${b.replace('.jpg','[2].jpg')}`]);
+ assert(!JSON.stringify(out).includes('jsessionid'));
+ assert.deepEqual(extractKawisPhotos(''),[]);assert.deepEqual(extractKawisPhotos('<p>사진 없음</p>'),[]);
+});
+test('보호동물 페이지: 같은 역할 문구가 두 번 붙은 8장도 순서대로 전부 읽고 대표는 첫 사진으로 정한다',()=>{
+ const sid='Xnc8ec7.ABC.aniwas2_servlet_front';
+ const files=['202612191712826','20261207181204','202612071812948[1]','20261207181283','202612071812151','202612071812205','202612071813001','202612071813002[2]'];
+ const roles=['전신-전면','얼굴-근접','전신-전면','전신-좌측(머리가 좌측)','전신-우측','얼굴-근접','얼굴-근접','전신-전면'];
+ const n14='인천-강화-2026-00614';
+ const page='<div class="animals-detail"><ul class="thum-list">'+files.map((f,i)=>{
+   const p=`/files/shelter/2026/12/${f}.jpg`, w='/front/fileMng/imageView.do;jsessionid='+sid+'?f='+p;
+   return `<li><a class="thum-zoom" href="${w}" title="공고번호-${n14} ${roles[i]}"><img class="photoArea" src="${w}" alt="공고번호-${n14} ${roles[i]}"></a></li>`;
+ }).join('')+'</ul></div>';
+ const r=readProtectionPhotos(page,n14);
+ assert.deepEqual(r.images,files.map(f=>origin+`/files/shelter/2026/12/${f}.jpg`));
+ assert.deepEqual(r.slots,{popfile1:origin+'/files/shelter/2026/12/'+files[0]+'.jpg',popfile2:origin+'/files/shelter/2026/12/'+files[1]+'.jpg'});
+ assert.equal(r.noticeNo,n14);assert(!JSON.stringify(r).includes('jsessionid'));
+ assert.throws(()=>readProtectionPhotos(page.replaceAll('00614','00615'),n14),/mismatch/);
+ assert.throws(()=>readProtectionPhotos('<html><body>사진 없음</body></html>',n14));
 });
 async function syncScene(t) {
  const d=await fs.mkdtemp(path.join(os.tmpdir(),'carelink-official-slots-'));t.after(()=>fs.rm(d,{recursive:true,force:true}));

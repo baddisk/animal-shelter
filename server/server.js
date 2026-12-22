@@ -8,7 +8,7 @@ const pkg = require('../package.json');
 const dataPath = require('../lib/dataPath');
 const { createAnimalSync, apiPhotoCount, filterAnimals, CRAWL_DELAY_MS } = require('../services/animalSync');
 const { registerQrRoutes } = require('./qrRoutes');
-const {readNoticePhotos, canonicalPhoto} = require('../services/noticePhotos');
+const {readProtectionPhotos, canonicalPhoto} = require('../services/noticePhotos');
 const { normalize: normalizeInstagramUrl } = require('../js/instagramPost');
 const careDate = require('../js/careLogDate');
 const { shareFromCode, inNotice, QrError } = require('../services/qrPhoto');
@@ -1166,27 +1166,42 @@ app.get('/api/image-proxy', async (req, res) => {
 // 🕷️ 공고 중 대상만 백그라운드에서 공개 상세 페이지를 읽는다.
 // 주소나 파일 번호를 추측하지 않고 HTML에 명시된 사진만 사용한다.
 // ==============================================================
-async function fetchDetailHtml(desertionNo) {
-  const detailRequest = url => axios.get(url, {
+async function fetchDetailHtml(desertionNo, pageUrl) {
+  const response = await axios.get(pageUrl, {
     params: {desertionNo, fileListCnt:50, pageSize:50}, timeout:8000, signal:AbortSignal.timeout(8000),
     maxRedirects:0, maxContentLength:3 * 1024 * 1024, httpsAgent, headers:SITE_HEADERS, responseType:'text'
   });
-  let response;
-  try { response = await detailRequest('https://www.animal.go.kr/front/awtis/public/publicDtl.do'); }
-  catch (err) {
-    // 기존 보호 상세 경로는 공개 공고 페이지가 없을 때만 사용한다. 차단·속도 제한은 재시도하지 않는다.
-    if (![404,410].includes(err.response?.status)) throw err;
-    await new Promise(resolve => setTimeout(resolve, CRAWL_DELAY_MS));
-    response = await detailRequest('https://www.animal.go.kr/front/awtis/protection/protectionDtl.do');
-  }
   const html = String(response.data || '');
   if (!/<(?:html|body|img)\b/i.test(html)) throw new Error('상세 페이지 없음');
   return html; // HTML 속성의 엔티티는 HTML 파서가 한 번만 해석한다.
 }
 
+function readDetailPhotos(html, noticeNo) {
+  const result = readProtectionPhotos(html, noticeNo);
+  const urls = Array.isArray(result) ? result : result?.images;
+  // 페이지는 받았는데 사진이 0장이면 성공이 아니다. 기존 결과를 지우지 않도록 실패로 올린다.
+  if (!Array.isArray(urls) || !urls.length) throw new Error('상세 페이지에서 사진을 찾지 못했습니다');
+  return result;
+}
+
 async function crawlDetailImages(no, noticeNo) {
   if (DEMO) return MOCK_EXTRA_IMAGES[no] || [];
-  return readNoticePhotos(await fetchDetailHtml(no), noticeNo);
+  // 읽을 페이지는 보호동물 페이지(사진 전부)다. 공고 페이지는 일부 사진만 보여준다.
+  let html = null;
+  try { html = await fetchDetailHtml(no, 'https://www.animal.go.kr/front/awtis/protection/protectionDtl.do'); }
+  catch (err) {
+    // 페이지 없음(404/410)일 때만 공고 페이지로 물러난다. 차단·속도 제한은 재시도하지 않는다.
+    if (![404,410].includes(err.response?.status)) throw err;
+  }
+  if (html !== null) {
+    try { return readDetailPhotos(html, noticeNo); }
+    catch (err) {
+      if (err.message === 'notice photo mismatch') throw err; // 다른 개체 페이지면 다른 주소로 속이지 않는다.
+      // 보호동물 페이지에서 사진을 찾지 못하면 아래 공고 페이지로 한 번만 물러난다.
+    }
+  }
+  await new Promise(resolve => setTimeout(resolve, CRAWL_DELAY_MS));
+  return readDetailPhotos(await fetchDetailHtml(no, 'https://www.animal.go.kr/front/awtis/public/publicDtl.do'), noticeNo);
 }
 app.get('/api/detail-images', (req, res) => {
   const no = String(req.query.desertionNo || '').trim();

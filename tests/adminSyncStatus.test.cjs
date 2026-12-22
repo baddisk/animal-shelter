@@ -22,6 +22,15 @@ test('마지막 성공 시각: 기기 시간대와 무관한 한국 HH:mm, 정�
  s.c.showSyncStatus({syncedAt:stamp,crawlTargets:2,running:true,diskOK:false});assert.equal(s.text(),'마지막 동기화 00:02 (0분 전) · 크롤링 대상 2마리 · 동기화 중 · 디스크 저장 실패');
  s.c.showSyncStatus({syncedAt:null,crawlTargets:0,diskOK:true});assert.equal(s.text(),'마지막 동기화 아직 없음 · 크롤링 대상 0마리');
 });
+test('크롤링 실패 건수는 크롤링 대상 옆에만 표시하고, 0건이면 표시하지 않는다',()=>{
+ const s=scene();
+ s.c.showSyncStatus({syncedAt:stamp,crawlTargets:8,crawlFailures:3,diskOK:true});
+ assert.equal(s.text(),'마지막 동기화 00:02 (0분 전) · 크롤링 대상 8마리 · 실패 3건');
+ s.c.showSyncStatus({syncedAt:stamp,crawlTargets:8,crawlFailures:0,diskOK:true});
+ assert.equal(s.text(),'마지막 동기화 00:02 (0분 전) · 크롤링 대상 8마리');
+ s.c.showSyncStatus({syncedAt:stamp,crawlTargets:8,diskOK:true});
+ assert(!s.text().includes('실패'));
+});
 test('보이는 관리자 화면은 1분마다 먼저 경과 시간 갱신: 느린 GET 합치기, 실패 시 이전 성공 시각 유지, 복귀 후 복구',async()=>{
  const s=scene();assert.deepEqual(s.tickers.map(t=>t.ms),[60000]);s.tick();assert.equal(s.requests.length,0);
  s.auth('fixture');s.c.showSyncStatus({syncedAt:stamp,crawlTargets:3,diskOK:true});s.age(60000);s.tick();
