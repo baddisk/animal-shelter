@@ -127,7 +127,8 @@ function syncTimeLabel(stamp, now = Date.now()) {
 }
 function renderSyncStatus() {
   const s = lastSyncStatus, el = document.getElementById('syncInfo');
-  let text = s ? `마지막 동기화 ${syncTimeLabel(s.syncedAt)} · 크롤링 대상 ${s.crawlTargets ?? 0}마리`
+  const failures = Math.max(0, Math.floor(Number(s?.crawlFailures ?? s?.crawlFailed ?? 0) || 0));
+  let text = s ? `마지막 동기화 ${syncTimeLabel(s.syncedAt)} · 크롤링 대상 ${s.crawlTargets ?? 0}마리${failures > 0 ? ` · 실패 ${failures}건` : ''}`
     : syncStatusFailed ? '동기화 상태를 확인할 수 없습니다.' : '마지막 동기화 확인 중…';
   if (syncingNow || (s?.running && !syncStatusFailed)) text += ' · 동기화 중';
   if (s?.diskOK === false) text += ' · 디스크 저장 실패';

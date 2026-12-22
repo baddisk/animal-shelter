@@ -110,7 +110,7 @@ test('API 1장 + 저장된 추가 사진: 첫 사진 중복을 제외한 화면�
   const first='https://openapi.animal.go.kr/openapi/service/rest/fileDownloadSrvc/files/shelter/a.jpg';
   const duplicate='https://www.animal.go.kr/files/shelter/a.jpg',extra='https://www.animal.go.kr/files/shelter/b.jpg';
   const {s,f,file}=await fixture(t);f.rows=[make(1,{popfile1:first})];
-  await fs.writeFile(file,JSON.stringify({items:f.rows,syncedAt:new Date(t0).toISOString(),extra:{'1':{images:[duplicate,extra],updTm:'v1',popfile1:first,popfile2:'',crawledAt:new Date(t0).toISOString()}}}));
+  await fs.writeFile(file,JSON.stringify({items:f.rows,syncedAt:new Date(t0).toISOString(),extra:{'1':{images:[duplicate,extra],updTm:'v1',popfile1:first,popfile2:'',crawledAt:new Date(t0).toISOString(),crawlVersion:2}}}));
   s.loadFromDisk();await s.runSync();assert.deepEqual(f.warm,[[first,400],[extra,160]]);assert.deepEqual(f.collect,[]);
 });
 
@@ -172,6 +172,39 @@ test('강제 순회 중 QR 누락 재조회: 새 목록은 먼저 반환, 변한
   const qr=s.refreshForShareMiss();assert.equal(qr,s.refreshForShareMiss());assert.equal(forced,s.runSync({force:true}));resume.release();
   assert(await qr);assert(s.findByShareId('4'));await third.wait;assert(s.getStatus().running);finish.release();assert(await forced);
   assert.deepEqual(seen,['1','2','1','3','4']);assert.equal(f.api,2);
+});
+test('updTm만 바뀌면 12시간이 지나지 않아도 다시 수집하고, 같은 입력이면 다시 수집하지 않는다',async t=>{
+  const {s,f}=await fixture(t);await s.runSync();assert.deepEqual(f.collect,['1']);
+  await s.runSync();assert.deepEqual(f.collect,['1']);
+  f.rows[0].updTm='v2';await s.runSync();assert.deepEqual(f.collect,['1','1']);
+  await s.runSync();assert.deepEqual(f.collect,['1','1']);
+});
+test('수집 실패 횟수·마지막 실패 시각 기록, 기존 사진 보존, 관리자 실패 건수, 성공 시 초기화',async t=>{
+  const {s,f,file,deps}=await fixture(t);await s.runSync();
+  assert.deepEqual(s.getImages('1'),[source('1')]);assert.equal(s.getStatus().crawlFailures,0);
+  f.bad=true;f.rows[0].updTm='v2';await s.runSync();
+  assert.deepEqual(s.getImages('1'),[source('1')],'실패해도 기존 사진을 지우지 않는다');
+  let rec=JSON.parse(await fs.readFile(file)).extra['1'];
+  assert.equal(rec.failCount,1);assert.equal(rec.lastFailAt,rec.attemptedAt);assert.match(rec.lastFailAt,/^2026-/);
+  assert.equal(s.getStatus().crawlFailures,1);
+  const restored=createAnimalSync(deps);restored.loadFromDisk();
+  assert.equal(restored.getStatus().crawlFailures,1,'재시작해도 실패 기록이 남는다');
+  assert.deepEqual(restored.getImages('1'),[source('1')]);
+  const tries=f.collect.length;await restored.runSync();assert.equal(f.collect.length,tries,'같은 입력은 실패 직후 바로 다시 때리지 않는다');
+  f.rows[0].updTm='v3';await restored.runSync();
+  rec=JSON.parse(await fs.readFile(file)).extra['1'];assert.equal(rec.failCount,2);assert.equal(restored.getStatus().crawlFailures,1);
+  f.bad=false;f.rows[0].updTm='v4';await restored.runSync();
+  rec=JSON.parse(await fs.readFile(file)).extra['1'];
+  assert.equal(rec.failCount,0);assert.equal(rec.lastFailAt,undefined);assert.equal(restored.getStatus().crawlFailures,0);
+});
+test('배포 후 1회 강제: 수집 버전이 없는 옛 성공 기록은 같은 입력·12시간 안에도 한 번만 다시 수집',async t=>{
+  const {s,f,file}=await fixture(t),stamp=new Date(t0).toISOString();
+  const old={images:[source('old')],galleryRead:true,noticeNo:f.rows[0].noticeNo,crawledAt:stamp,updTm:'v1',popfile1:f.rows[0].popfile1,popfile2:''};
+  await fs.writeFile(file,JSON.stringify({items:f.rows,syncedAt:stamp,extra:{'1':old}}));
+  s.loadFromDisk();assert.deepEqual(s.getImages('1'),[source('old')]);
+  await s.runSync();assert.deepEqual(f.collect,['1'],'옛 기록은 배포 후 첫 기회에 한 번 강제 수집');
+  assert.equal(JSON.parse(await fs.readFile(file)).extra['1'].crawlVersion,2);
+  await s.runSync();assert.deepEqual(f.collect,['1'],'버전이 남으면 다시 강제하지 않는다');
 });
 test('KST 09:00 포함·20:00 제외, 날짜 경계를 넘어도 완료 시각으로 10분/30분을 선택',()=>{
   for (const [time,minutes] of [['08:59:59.999',30],['09:00:00.000',10],['19:59:59.999',10],['20:00:00.000',30],['23:59:59.999',30],['00:00:00.000',30]]) {
